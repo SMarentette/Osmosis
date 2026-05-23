@@ -132,3 +132,26 @@ def test_component_manager_resolves_eir_acronym_type_names():
     assert chiller.name == "Chiller 1"
     assert chiller.raw.referenceCOP() == 3.0
     assert chiller.raw.isReferenceCapacityAutosized()
+
+
+def test_component_manager_get_by_name_returns_matching_object():
+    model = osmo.Model.new()
+    model.schedule_ruleset.create("Unoccupied")
+    target = model.schedule_ruleset.create("NECB-A-Fan")
+
+    result = model.schedule_ruleset.get_by_name("NECB-A-Fan")
+
+    assert result is not None
+    assert result.handle == target.handle
+
+
+def test_component_manager_require_by_name_raises_when_missing():
+    model = osmo.Model.new()
+    model.schedule_ruleset.create("NECB-A-Fan")
+
+    try:
+        model.schedule_ruleset.require_by_name("Missing Schedule")
+    except KeyError as exc:
+        assert "Missing Schedule" in str(exc)
+    else:
+        raise AssertionError("Expected KeyError")

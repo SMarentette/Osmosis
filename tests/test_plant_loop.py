@@ -13,6 +13,69 @@ def test_model_plant_loops_returns_wrapped_plant_loops():
     assert plant_loop.name == "Heating Loop"
 
 
+def test_model_get_plant_loop_by_name_returns_matching_loop():
+    model = osmo.Model.new()
+    model.plant_loop.create(name="Low Temp Heating Loop")
+    target_loop = model.plant_loop.create(name="High Temp Heating Loop")
+
+    result = model.get_plant_loop_by_name("High Temp Heating Loop")
+
+    assert result is not None
+    assert result.handle == target_loop.handle
+
+
+def test_model_get_by_name_accepts_type_names_and_collections():
+    model = osmo.Model.new()
+    target_loop = model.plant_loop.create(name="High Temp Heating Loop")
+    target_schedule = model.schedule_ruleset.create("NECB-A-Fan")
+
+    assert (
+        model.get_by_name("plant_loop", "High Temp Heating Loop").handle
+        == target_loop.handle
+    )
+    assert (
+        model.get_by_name("PlantLoop", "High Temp Heating Loop").handle
+        == target_loop.handle
+    )
+    assert (
+        model.get_by_name(model.schedule_rulesets, "NECB-A-Fan").handle
+        == target_schedule.handle
+    )
+
+
+def test_model_get_by_name_supports_case_insensitive_match():
+    model = osmo.Model.new()
+    target_loop = model.plant_loop.create(name="High Temp Heating Loop")
+
+    result = model.get_by_name(
+        "plant_loop",
+        "high temp heating loop",
+        case_sensitive=False,
+    )
+
+    assert result is not None
+    assert result.handle == target_loop.handle
+
+
+def test_model_require_by_name_raises_when_missing():
+    model = osmo.Model.new()
+    model.plant_loop.create(name="Heating Loop")
+
+    try:
+        model.require_by_name("plant_loop", "Cooling Loop")
+    except KeyError as exc:
+        assert "Cooling Loop" in str(exc)
+    else:
+        raise AssertionError("Expected KeyError")
+
+
+def test_model_get_plant_loop_by_name_returns_none_when_missing():
+    model = osmo.Model.new()
+    model.plant_loop.create(name="Heating Loop")
+
+    assert model.get_plant_loop_by_name("Cooling Loop") is None
+
+
 def test_plant_loop_adds_supply_demand_and_manager_components():
     model = osmo.Model.new()
     loop = model.plant_loop.create(name="Heating Loop")

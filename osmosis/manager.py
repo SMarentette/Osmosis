@@ -11,7 +11,19 @@ if TYPE_CHECKING:
 T = TypeVar("T", bound="OsmObject")
 
 _ACRONYMS = {"Cop", "Dx", "Hvac", "Vav", "Doas", "Eer", "Eir", "Iplv"}
-_CONNECTOR_WORDS = {"and", "at", "by", "for", "from", "in", "of", "per", "to"}
+_CONNECTOR_WORDS = {
+    "and",
+    "at",
+    "by",
+    "for",
+    "from",
+    "in",
+    "is",
+    "of",
+    "or",
+    "per",
+    "to",
+}
 
 
 class ComponentManager(Generic[T]):
@@ -67,6 +79,21 @@ class ComponentManager(Generic[T]):
     def all(self) -> list[T]:
         """Return all instances of this type in the model, wrapped."""
         return list(self)
+
+    def get_by_name(self, name: str, *, case_sensitive: bool = True) -> T | None:
+        """Return the first object with a matching name, or None."""
+        for obj in self:
+            obj_name = getattr(obj, "name", None)
+            if _names_match(obj_name, name, case_sensitive=case_sensitive):
+                return obj
+        return None
+
+    def require_by_name(self, name: str, *, case_sensitive: bool = True) -> T:
+        """Return the named object, raising KeyError when it is missing."""
+        obj = self.get_by_name(name, case_sensitive=case_sensitive)
+        if obj is None:
+            raise KeyError(f"{self._os_cls.__name__} named {name!r} was not found")
+        return obj
 
     def __iter__(self) -> Iterator[T]:
         from .registry import wrap_collection
@@ -134,6 +161,16 @@ def _first_existing(obj, names: list[str]) -> str | None:
         if hasattr(obj, name):
             return name
     return None
+
+
+def _names_match(candidate, expected: str, *, case_sensitive: bool = True) -> bool:
+    if candidate is None:
+        return False
+
+    candidate = str(candidate)
+    if case_sensitive:
+        return candidate == expected
+    return candidate.casefold() == expected.casefold()
 
 
 def _snake_to_pascal_candidates(snake: str) -> list[str]:

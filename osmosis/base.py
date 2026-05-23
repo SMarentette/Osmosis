@@ -50,6 +50,13 @@ class OsmObject:
         self._os_obj.addToNode(OsmObject.unwrap(node))
         return self
 
+    def add_to_thermal_zone(self, zone) -> "OsmObject":
+        """Add this component to a thermal zone. Returns self for chaining."""
+        if not hasattr(self._os_obj, "addToThermalZone"):
+            raise AttributeError(f"Cannot add '{type(self).__name__}' to a thermal zone")
+        self._os_obj.addToThermalZone(OsmObject.unwrap(zone))
+        return self
+
     @property
     def inlet_node(self) -> "OsmObject | None":
         """Wrapped inlet node, or None when this object has not been connected."""
@@ -224,7 +231,15 @@ class OsmObject:
         for candidate in names:
             # Try camelCase setter: setX(value) , where X = attribute name
             setter_name = f"set{candidate[0].upper()}{candidate[1:]}"
+            autosizer_name = f"autosize{candidate[0].upper()}{candidate[1:]}"
 
+            if (
+                isinstance(value, str)
+                and value.lower() == "autosize"
+                and hasattr(self._os_obj, autosizer_name)
+            ):
+                getattr(self._os_obj, autosizer_name)()
+                return
             if hasattr(self._os_obj, setter_name):
                 getattr(self._os_obj, setter_name)(value)
                 return
@@ -360,9 +375,11 @@ class OsmObject:
     @staticmethod
     def _snake_to_camel_candidates(snake_str: str) -> list[str]:
         candidates = [OsmObject._snake_to_camel(snake_str)]
-        if "_in_" in snake_str:
+        connector_words = {
+            "and", "at", "by", "for", "from", "in", "is", "of", "or", "per", "to"
+        }
+        if any(f"_{word}_" in snake_str for word in connector_words):
             parts = snake_str.split("_")
-            connector_words = {"at", "for", "in", "of", "to"}
             candidate = parts[0] + ''.join(
                 word if word in connector_words else word.capitalize()
                 for word in parts[1:]

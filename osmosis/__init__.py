@@ -34,14 +34,20 @@ from .air_terminal import AirTerminalSingleDuctVAVReheat
 from .plant_loop import PlantLoop
 from .setpoint_manager import SetpointManagerOutdoorAirReset, SetpointManagerScheduled
 from .setpoint_manager_single_zone_reheat import SetpointManagerSingleZoneReheat
-from .zone_hvac import ZoneHVACUnitHeater
+from .zone_hvac import (
+    ZoneHVACFourPipeFanCoil,
+    ZoneHVACPackagedTerminalAirConditioner,
+    ZoneHVACPackagedTerminalHeatPump,
+    ZoneHVACUnitHeater,
+    ZoneHVACWaterToAirHeatPump,
+)
 from .fan_system_model import FanSystemModel
 from .coil_cooling_dx_single_speed import CoilCoolingDXSingleSpeed
 from .coil_heating_dx_single_speed import CoilHeatingDXSingleSpeed
 from .coil_heating_electric import CoilHeatingElectric
 from .water_coil import CoilCoolingWater, CoilHeatingWater
 from .air_loop_hvac_unitary_system import AirLoopHVACUnitarySystem
-from .schedules import create_daily_schedule
+from .schedules import create_daily_schedule, create_ruleset_schedule
 
 # Suppress SWIG memory leak warnings
 warnings.filterwarnings("ignore", message="swig/python detected a memory leak")
@@ -77,7 +83,11 @@ __all__ = [
     "SetpointManagerOutdoorAirReset",
     "SetpointManagerScheduled",
     "SetpointManagerSingleZoneReheat",
+    "ZoneHVACFourPipeFanCoil",
+    "ZoneHVACPackagedTerminalAirConditioner",
+    "ZoneHVACPackagedTerminalHeatPump",
     "ZoneHVACUnitHeater",
+    "ZoneHVACWaterToAirHeatPump",
     "FanSystemModel",
     "CoilCoolingDXSingleSpeed",
     "CoilHeatingDXSingleSpeed",
@@ -86,6 +96,7 @@ __all__ = [
     "CoilHeatingWater",
     "AirLoopHVACUnitarySystem",
     "create_daily_schedule",
+    "create_ruleset_schedule",
     "wrap",
     "wrap_collection",
     "register_custom_wrapper",

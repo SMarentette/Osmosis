@@ -26,13 +26,13 @@ def create_daily_schedule(
     """
     _validate_hours(hours)
 
-    limits = model.add_schedule_type_limits(f"{name} Type Limits")
+    limits = model.schedule_type_limits.create(name=f"{name} Type Limits")
     limits.lower_limit_value = 0.0
     limits.upper_limit_value = 1.0
     limits.numeric_type = "Continuous"
     limits.unit_type = "Dimensionless"
 
-    schedule = model.add_schedule_ruleset(name)
+    schedule = model.schedule_ruleset.create(name=name)
     schedule.schedule_type_limits = limits
 
     day_schedule = schedule.default_day_schedule
@@ -47,6 +47,40 @@ def create_daily_schedule(
 
     if cursor < 24:
         day_schedule.add_value(24, 0, 0.0)
+
+    return schedule
+
+
+def create_ruleset_schedule(
+    model: Model,
+    name: str,
+    default_value: float = 0.0,
+    *,
+    unit_type: str | None = None,
+    lower_limit_value: float | None = 0.0,
+    upper_limit_value: float | None = 1.0,
+    numeric_type: str = "Continuous",
+) -> ScheduleRuleset:
+    """Create a constant-default ScheduleRuleset with optional type limits."""
+    schedule = model.schedule_ruleset.create(name=name)
+    day_schedule = schedule.default_day_schedule
+    day_schedule.clear_values()
+    day_schedule.add_value(24, 0, default_value)
+
+    if any(
+        item is not None
+        for item in (unit_type, lower_limit_value, upper_limit_value, numeric_type)
+    ):
+        limits = model.schedule_type_limits.create(name=f"{name} Type Limits")
+        if lower_limit_value is not None:
+            limits.lower_limit_value = lower_limit_value
+        if upper_limit_value is not None:
+            limits.upper_limit_value = upper_limit_value
+        if numeric_type is not None:
+            limits.numeric_type = numeric_type
+        if unit_type is not None:
+            limits.unit_type = unit_type
+        schedule.schedule_type_limits = limits
 
     return schedule
 

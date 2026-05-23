@@ -1,13 +1,14 @@
 """Wrapper for openstudio.model.Model"""
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any
 
 import openstudio
 
 from .base import OsmObject
 from .registry import get_wrapper_for_snake, wrap, wrap_collection
-from .manager import ComponentManager
+from .manager import ComponentManager, _names_match
 from .space_type import SpaceType
 from .default_schedule_set import DefaultScheduleSet
 from .people_definition import PeopleDefinition
@@ -16,6 +17,9 @@ from .electric_equipment_definition import ElectricEquipmentDefinition
 from .people import People
 from .lights import Lights
 from .electric_equipment import ElectricEquipment
+
+if TYPE_CHECKING:
+    from .plant_loop import PlantLoop
 
 
 class Model(OsmObject):
@@ -91,6 +95,29 @@ class Model(OsmObject):
 
         return create_daily_schedule(self, name, hours)
 
+    def create_ruleset_schedule(
+        self,
+        name: str,
+        default_value: float = 0.0,
+        *,
+        unit_type: str | None = None,
+        lower_limit_value: float | None = 0.0,
+        upper_limit_value: float | None = 1.0,
+        numeric_type: str = "Continuous",
+    ) -> ScheduleRuleset:
+        """Create a ScheduleRuleset with a constant default day value."""
+        from .schedules import create_ruleset_schedule
+
+        return create_ruleset_schedule(
+            self,
+            name,
+            default_value,
+            unit_type=unit_type,
+            lower_limit_value=lower_limit_value,
+            upper_limit_value=upper_limit_value,
+            numeric_type=numeric_type,
+        )
+
     def create_constant_schedule(
         self,
         name: str,
@@ -160,6 +187,104 @@ class Model(OsmObject):
     def plant_loops(self) -> list[OsmObject]:
         """Get all plant loops in the model."""
         return [wrap(plant_loop) for plant_loop in self._os_obj.getPlantLoops()]
+
+    def get_plant_loop_by_name(self, name: str) -> PlantLoop | None:
+        """Return the first plant loop with an exact name match."""
+        return self.get_by_name("plant_loop", name)
+
+    def get_by_name(
+        self,
+        object_type,
+        name: str,
+        *,
+        case_sensitive: bool = True,
+    ) -> OsmObject | None:
+        """Return the first named object of a type or collection.
+
+        Args:
+            object_type: A model attribute name, SDK type name, manager, or
+                iterable collection. Examples: "plant_loop",
+                "schedule_ruleset", "plant_loops", or model.schedule_rulesets.
+            name: Object name to match.
+            case_sensitive: Match names exactly by default.
+        """
+        for obj in self._objects_for_name_query(object_type):
+            obj_name = getattr(obj, "name", None)
+            if _names_match(obj_name, name, case_sensitive=case_sensitive):
+                return obj
+        return None
+
+    def require_by_name(
+        self,
+        object_type,
+        name: str,
+        *,
+        case_sensitive: bool = True,
+    ) -> OsmObject:
+        """Return a named object, raising KeyError when it is missing."""
+        obj = self.get_by_name(
+            object_type,
+            name,
+            case_sensitive=case_sensitive,
+        )
+        if obj is None:
+            type_name = (
+                object_type
+                if isinstance(object_type, str)
+                else type(object_type).__name__
+            )
+            raise KeyError(f"{type_name} named {name!r} was not found")
+        return obj
+
+    def _objects_for_name_query(self, object_type) -> Iterable:
+        if isinstance(object_type, str):
+            object_type = self._resolve_name_query_target(object_type)
+
+        if isinstance(object_type, ComponentManager):
+            return object_type
+
+        if isinstance(object_type, Iterable):
+            return object_type
+
+        raise TypeError(
+            "object_type must be a model attribute name, ComponentManager, "
+            "or iterable collection"
+        )
+
+    def _resolve_name_query_target(self, object_type: str):
+        snake_name = self._type_name_to_snake(object_type)
+        candidates = [snake_name]
+
+        if snake_name.endswith("s"):
+            singular = snake_name[:-1]
+            if singular not in candidates:
+                candidates.append(singular)
+        else:
+            plural = f"{snake_name}s"
+            if plural not in candidates:
+                candidates.append(plural)
+        if object_type not in candidates:
+            candidates.append(object_type)
+
+        for candidate in candidates:
+            try:
+                return getattr(self, candidate)
+            except AttributeError:
+                continue
+
+        raise AttributeError(
+            f"'{type(self).__name__}' has no named object collection "
+            f"or manager for '{object_type}'"
+        )
+
+    @staticmethod
+    def _type_name_to_snake(name: str) -> str:
+        import re
+
+        name = name.replace(":", "_").replace("-", "_")
+        name = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
+        name = re.sub(r"([a-z\d])([A-Z])", r"\1_\2", name)
+        return re.sub(r"__+", "_", name).strip("_").lower()
 
     @property
     def zone_hvacs(self) -> list[OsmObject]:
