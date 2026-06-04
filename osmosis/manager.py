@@ -116,14 +116,34 @@ class ComponentManager(Generic[T]):
             return self._os_cls(self._raw_model)
         except TypeError as original_error:
             if not hasattr(self._raw_model, "alwaysOnDiscreteSchedule"):
-                raise
-            try:
-                return self._os_cls(
-                    self._raw_model,
-                    self._raw_model.alwaysOnDiscreteSchedule(),
-                )
-            except TypeError:
-                raise original_error
+                pass
+            else:
+                try:
+                    return self._os_cls(
+                        self._raw_model,
+                        self._raw_model.alwaysOnDiscreteSchedule(),
+                    )
+                except TypeError:
+                    pass
+
+            # Some SDK types (e.g. ElectricEquipment, Lights, People) require a
+            # Definition object as their sole constructor argument rather than a
+            # Model.  If the caller supplied a kwarg ending in '_definition',
+            # unwrap it and try using it as the constructor argument.  Pop it
+            # from kwargs so the create() loop won't redundantly call its setter.
+            if kwargs:
+                for key in list(kwargs.keys()):
+                    if key.endswith("_definition"):
+                        defn = kwargs[key]
+                        raw_defn = defn._os_obj if hasattr(defn, "_os_obj") else defn
+                        try:
+                            result = self._os_cls(raw_defn)
+                            kwargs.pop(key)
+                            return result
+                        except TypeError:
+                            pass
+
+            raise original_error
 
 
 def _snake_to_setter(snake: str) -> str:

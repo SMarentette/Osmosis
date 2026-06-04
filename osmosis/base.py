@@ -23,6 +23,9 @@ class OsmObject:
     """
     __slots__ = ("_os_obj",)
     _attr_cache: dict[tuple[type, str], str] = {}
+    _ACRONYMS: frozenset[str] = frozenset({
+        "cop", "eir", "hvac", "dx", "vav", "vrf", "chw", "hw", "id"
+    })
 
     def __init__(self, os_obj: Any):
         """
@@ -386,6 +389,15 @@ class OsmObject:
             )
             if candidate not in candidates:
                 candidates.append(candidate)
+        # Generate acronym-aware candidate (e.g. reference_cop -> referenceCOP)
+        parts = snake_str.split("_")
+        if any(word in OsmObject._ACRONYMS for word in parts[1:]):
+            acronym_candidate = parts[0] + ''.join(
+                word.upper() if word in OsmObject._ACRONYMS else word.capitalize()
+                for word in parts[1:]
+            )
+            if acronym_candidate not in candidates:
+                candidates.append(acronym_candidate)
         return candidates
 
     def __repr__(self) -> str:
