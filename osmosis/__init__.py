@@ -42,6 +42,7 @@ from .zone_hvac import (
     ZoneHVACWaterToAirHeatPump,
 )
 from .fan_system_model import FanSystemModel
+from .curve_biquadratic import CurveBiquadratic
 from .coil_cooling_dx_single_speed import CoilCoolingDXSingleSpeed
 from .coil_heating_dx_single_speed import CoilHeatingDXSingleSpeed
 from .coil_heating_electric import CoilHeatingElectric

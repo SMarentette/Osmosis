@@ -55,7 +55,19 @@ class ComponentManager(Generic[T]):
             if name is not None:
                 raw.setName(name)
 
+            aliases = getattr(self._wrapper_cls, '_kwarg_aliases', {})
             for key, val in kwargs.items():
+                # Allow wrapper classes to hard-code the exact SDK setter name
+                # for kwargs whose camelCase transform is ambiguous (e.g. POW, TIMES).
+                if key in aliases:
+                    setter = aliases[key]
+                    if _is_autosize_value(val):
+                        autosizer = 'autosize' + setter[3:]
+                        if hasattr(raw, autosizer):
+                            getattr(raw, autosizer)()
+                            continue
+                    getattr(raw, setter)(val)
+                    continue
                 setters = _snake_to_setter_candidates(key)
                 autosizers = _snake_to_autosizer_candidates(key)
                 autosizer = _first_existing(raw, autosizers)
