@@ -1,6 +1,9 @@
+import xml.dom.minidom as minidom
+
 import openstudio
 import osmosis as osmo
 from osmosis.air_loop import MermaidDiagram
+from osmosis.loop_diagram import render_air_loop
 
 
 def test_model_air_loops_returns_wrapped_air_loops():
@@ -350,3 +353,75 @@ def test_mermaid_diagram_can_render_non_zoomable_html():
 
     assert "Zoom" not in html
     assert "<img" in html
+
+
+def _vav_loop_with_oa_and_zones():
+    # Returns (loop, keepalive). The keepalive list holds every SWIG object the
+    # caller must keep referenced: if these are collected before the loop is
+    # rendered, OpenStudio's SWIG finalizers leave a stale CPython error
+    # indicator that makes the next SDK call (e.g. supplyComponents) fail. This
+    # affects any reader of the loop, including the legacy Mermaid renderer.
+    model = osmo.Model.new()
+    loop = model.air_loop.create(name="SVG Loop")
+    controller_oa = openstudio.model.ControllerOutdoorAir(model.raw)
+    controller_mech_vent = openstudio.model.ControllerMechanicalVentilation(model.raw)
+    oa_system = openstudio.model.AirLoopHVACOutdoorAirSystem(model.raw)
+    loop.add_outdoor_air(oa_system, controller_oa, controller_mech_vent)
+    fan = openstudio.model.FanSystemModel(model.raw)
+    fan.setName("Supply Fan")
+    loop.add_to_supply(osmo.wrap(fan))
+    manager = openstudio.model.SetpointManagerOutdoorAirReset(model.raw)
+    manager.setName("SAT Reset")
+    manager.addToNode(loop.raw.supplyOutletNode())
+    zone_1 = model.thermal_zone.create(name="Zone 1")
+    loop.add_branch(zone_1)
+    zone_2 = model.thermal_zone.create(name="Zone 2")
+    loop.add_branch(zone_2)
+    keepalive = [model, controller_oa, controller_mech_vent, oa_system, fan,
+                 manager, zone_1, zone_2]
+    return loop, keepalive
+
+
+def test_loop_diagram_renders_well_formed_svg_with_loop_regions():
+    loop, _keepalive = _vav_loop_with_oa_and_zones()
+
+    diagram = render_air_loop(loop.raw)
+    svg = str(diagram)
+
+    # Valid XML that mimics the OpenStudio racetrack: supply, demand, OA branch.
+    minidom.parseString(svg)
+    assert "<svg" in svg
+    assert "Supply Inlet" in svg and "Supply Outlet" in svg
+    assert "Demand Inlet" in svg and "Demand Outlet" in svg
+    assert "Outdoor Air" in svg and "Relief Air" in svg
+    assert "Supply Equipment" in svg
+    assert "Supply Fan" in svg  # the fan's name renders on its box
+    assert diagram._info  # per-component data is captured for interactivity
+
+
+def test_loop_diagram_embeds_clickable_component_fields():
+    loop, _keepalive = _vav_loop_with_oa_and_zones()
+
+    diagram = render_air_loop(loop.raw)
+    html = diagram._repr_html_()
+
+    # Each component carries a data-cid and its IDD fields are embedded as JSON
+    # for the hover tooltip / click-to-inspect detail panel.
+    assert "data-cid=" in html
+    assert 'class="osm-data"' in html
+    assert "Availability Schedule Name" in html  # a fan IDD field
+    # interactive affordances
+    assert "tooltip" in html and "panel" in html
+    info = diagram._info
+    assert any(c["type"] == "Fan System Model" for c in info.values())
+
+
+def test_loop_diagram_minimize_demand_collapses_zones():
+    loop, _keepalive = _vav_loop_with_oa_and_zones()
+
+    diagram = render_air_loop(loop.raw, minimize_demand=True)
+    svg = str(diagram)
+
+    assert "2 Zones" in svg
+    assert "Zone 1" not in svg
+    assert "Zone 2" not in svg

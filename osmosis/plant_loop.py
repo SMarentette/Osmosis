@@ -123,18 +123,41 @@ class PlantLoop(OsmObject):
     def show(
         self,
         show_names: bool = True,
-        width=3000,
+        width="100%",
         zoomable: bool = True,
+        engine: str = "svg",
     ) -> None:
-        """Render the plant loop as a Mermaid diagram in a Jupyter notebook."""
-        src = self._build_mermaid(show_names=show_names)
-        diagram = MermaidDiagram(src, width=width, zoomable=zoomable)
+        """Render the plant loop in a Jupyter notebook.
+
+        By default this draws an interactive, OpenStudio-style SVG loop with
+        supply equipment along the top and demand equipment along the bottom.
+        Hover a component for a tooltip and click it to inspect its IDD
+        fields. Pass ``engine="mermaid"`` for the legacy Mermaid renderer.
+        """
+        if engine == "mermaid":
+            src = self._build_mermaid(show_names=show_names)
+            diagram = MermaidDiagram(
+                src,
+                width=width if isinstance(width, int) else 3000,
+                zoomable=zoomable,
+            )
+            try:
+                from IPython.display import HTML, display
+
+                display(HTML(diagram._repr_html_()))
+            except ImportError:
+                print(src)
+            return
+
+        from .loop_diagram import render_plant_loop
+
+        diagram = render_plant_loop(self._os_obj, width=width)
         try:
             from IPython.display import HTML, display
 
             display(HTML(diagram._repr_html_()))
         except ImportError:
-            print(src)
+            print(self._build_mermaid(show_names=show_names))
 
 
 def _component_label(raw) -> str:

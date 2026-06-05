@@ -273,6 +273,47 @@ class AirLoopHVAC(OsmObject):
     def show(
         self,
         show_names: bool = True,
+        width="100%",
+        zoomable: bool = True,
+        minimize_demand: bool = False,
+        demand_toggle: bool = True,
+        engine: str = "svg",
+    ) -> None:
+        """Render the air loop in a Jupyter notebook.
+
+        By default this draws an interactive, OpenStudio-style SVG "racetrack"
+        loop: supply side along the top, demand zones along the bottom, an
+        outdoor-air branch, and small circular nodes between components. Hover
+        a component for a tooltip and click it to pin a panel listing every
+        IDD field. Pass ``engine="mermaid"`` for the legacy Mermaid renderer.
+        """
+        if engine == "mermaid":
+            self._show_mermaid(
+                show_names=show_names,
+                width=width if isinstance(width, int) else 3600,
+                zoomable=zoomable,
+                minimize_demand=minimize_demand,
+                demand_toggle=demand_toggle,
+            )
+            return
+
+        from .loop_diagram import render_air_loop
+
+        diagram = render_air_loop(
+            self._os_obj,
+            minimize_demand=minimize_demand,
+            width=width,
+        )
+        try:
+            from IPython.display import HTML, display
+
+            display(HTML(diagram._repr_html_()))
+        except ImportError:
+            print(self._build_mermaid(show_names=show_names))
+
+    def _show_mermaid(
+        self,
+        show_names: bool = True,
         width=3600,
         zoomable: bool = True,
         minimize_demand: bool = False,
