@@ -1,20 +1,46 @@
-"""Common unit conversions for OpenStudio workflows."""
+"""Common unit conversions for OpenStudio/EnergyPlus workflows."""
 
 
 class Convert:
+    # flow
     M3_PER_SECOND_TO_CFM = 2118.88
     CFM_TO_M3_PER_SECOND = 1 / M3_PER_SECOND_TO_CFM
     W_PER_M3_PER_SECOND_TO_W_PER_CFM = 1 / M3_PER_SECOND_TO_CFM
     W_PER_CFM_TO_W_PER_M3_PER_SECOND = M3_PER_SECOND_TO_CFM
 
+    # area
     M2_TO_FT2 = 10.7639
     FT2_TO_M2 = 1 / M2_TO_FT2
 
+    # length
     M_TO_FT = 3.28084
     FT_TO_M = 1 / M_TO_FT
 
+    # power / capacity
     W_TO_BTU_PER_HOUR = 3.41214
     BTU_PER_HOUR_TO_W = 1 / W_TO_BTU_PER_HOUR
+
+    MBH_TO_W = 1000 * BTU_PER_HOUR_TO_W  # MBh = thousand Btu/h
+    W_TO_MBH = 1 / MBH_TO_W
+
+    TON_TO_W = 12000 * BTU_PER_HOUR_TO_W  # 1 ton = 12,000 Btu/h
+    W_TO_TON = 1 / TON_TO_W
+
+    KW_TO_W = 1000.0
+    W_TO_KW = 1 / KW_TO_W
+
+    HP_TO_W = 745.699872  # mechanical hp
+    W_TO_HP = 1 / HP_TO_W
+
+    # static pressure (in H2O at 60F)
+    IN_H2O_TO_PA = 248.84
+    PA_TO_IN_H2O = 1 / IN_H2O_TO_PA
+
+    # EER / IEER (Btu/W.h) -> COP (W/W)
+    EER_TO_COP = BTU_PER_HOUR_TO_W
+    COP_TO_EER = W_TO_BTU_PER_HOUR
+    IEER_TO_COP = EER_TO_COP
+    COP_TO_IEER = COP_TO_EER
 
     @staticmethod
     def m3_per_second_to_cfm(value: float) -> float:
@@ -33,9 +59,89 @@ class Convert:
         return value * Convert.W_PER_CFM_TO_W_PER_M3_PER_SECOND
 
     @staticmethod
+    def m2_to_ft2(value: float) -> float:
+        return value * Convert.M2_TO_FT2
+
+    @staticmethod
+    def ft2_to_m2(value: float) -> float:
+        return value * Convert.FT2_TO_M2
+
+    @staticmethod
+    def m_to_ft(value: float) -> float:
+        return value * Convert.M_TO_FT
+
+    @staticmethod
+    def ft_to_m(value: float) -> float:
+        return value * Convert.FT_TO_M
+
+    @staticmethod
     def c_to_f(value: float) -> float:
         return value * 9 / 5 + 32
 
     @staticmethod
     def f_to_c(value: float) -> float:
         return (value - 32) * 5 / 9
+
+    @staticmethod
+    def w_to_btu_per_hour(value: float) -> float:
+        return value * Convert.W_TO_BTU_PER_HOUR
+
+    @staticmethod
+    def btu_per_hour_to_w(value: float) -> float:
+        return value * Convert.BTU_PER_HOUR_TO_W
+
+    @staticmethod
+    def mbh_to_w(value: float) -> float:
+        return value * Convert.MBH_TO_W
+
+    @staticmethod
+    def w_to_mbh(value: float) -> float:
+        return value * Convert.W_TO_MBH
+
+    @staticmethod
+    def ton_to_w(value: float) -> float:
+        return value * Convert.TON_TO_W
+
+    @staticmethod
+    def w_to_ton(value: float) -> float:
+        return value * Convert.W_TO_TON
+
+    @staticmethod
+    def kw_to_w(value: float) -> float:
+        return value * Convert.KW_TO_W
+
+    @staticmethod
+    def w_to_kw(value: float) -> float:
+        return value * Convert.W_TO_KW
+
+    @staticmethod
+    def hp_to_w(value: float) -> float:
+        return value * Convert.HP_TO_W
+
+    @staticmethod
+    def w_to_hp(value: float) -> float:
+        return value * Convert.W_TO_HP
+
+    @staticmethod
+    def in_h2o_to_pa(value: float) -> float:
+        return value * Convert.IN_H2O_TO_PA
+
+    @staticmethod
+    def pa_to_in_h2o(value: float) -> float:
+        return value * Convert.PA_TO_IN_H2O
+
+    @staticmethod
+    def eer_to_cop(value: float) -> float:
+        return value * Convert.EER_TO_COP
+
+    @staticmethod
+    def cop_to_eer(value: float) -> float:
+        return value * Convert.COP_TO_EER
+
+    @staticmethod
+    def ieer_to_cop(value: float) -> float:
+        return value * Convert.IEER_TO_COP
+
+    @staticmethod
+    def cop_to_ieer(value: float) -> float:
+        return value * Convert.COP_TO_IEER
