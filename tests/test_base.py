@@ -86,6 +86,43 @@ def test_snake_case_can_fall_back_to_lowercase_in_connector_word():
     assert obj.raw.value is True
 
 
+class FakeMultiConnector:
+    # Mirrors a real OpenStudio field: "Fraction of Input Converted to Radiant
+    # Energy" -> setFractionofInputConvertedtoRadiantEnergy (connector words
+    # "of"/"to" stay lowercase, with no clean rule to derive that).
+    def fractionofInputConvertedtoRadiantEnergy(self):
+        return 0.3
+
+    def setFractionofInputConvertedtoRadiantEnergy(self, value):
+        self.value = value
+
+
+def test_resolves_multiple_lowercase_connector_words():
+    obj = OsmObject(FakeMultiConnector())
+
+    assert obj.fraction_of_input_converted_to_radiant_energy == 0.3
+
+    obj.fraction_of_input_converted_to_radiant_energy = 0.6
+
+    assert obj.raw.value == 0.6
+
+
+class FakeAutosizable:
+    def setMaximumAirFlowRate(self, value):
+        self.value = value
+
+    def autosizeMaximumAirFlowRate(self):
+        self.value = "autosized"
+
+
+def test_autosize_string_routes_to_autosizer():
+    obj = OsmObject(FakeAutosizable())
+
+    obj.maximum_air_flow_rate = "autosize"
+
+    assert obj.raw.value == "autosized"
+
+
 class FakeRemovable:
     def __init__(self):
         self.removed = False

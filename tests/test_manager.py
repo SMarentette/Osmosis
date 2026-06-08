@@ -31,6 +31,26 @@ def test_component_manager_create_supports_autosize_kwargs():
     assert controller.raw.isMaximumOutdoorAirFlowRateAutosized()
 
 
+def test_component_manager_create_matches_lowercase_connector_setters():
+    # The SDK setters keep connector words lowercase with no derivable rule:
+    # setFractionofInputConvertedtoRadiantEnergy ("of"/"to") and
+    # setFractionofRadiantEnergyIncidentonPeople ("of"/"on"). Normalized
+    # matching resolves both without a hardcoded connector list.
+    model = osmo.Model.new()
+
+    rad = model.zone_hvac_high_temperature_radiant.create(
+        name="Radiant",
+        maximum_power_input=24000,
+        fuel_type="Electricity",
+        fraction_of_input_converted_to_radiant_energy=0.7,
+        fraction_of_radiant_energy_incident_on_people=0.2,
+        temperature_control_type="MeanAirTemperature",
+    )
+
+    assert rad.raw.fractionofInputConvertedtoRadiantEnergy() == 0.7
+    assert rad.raw.fractionofRadiantEnergyIncidentonPeople() == 0.2
+
+
 def test_component_manager_create_keeps_numeric_setter_kwargs():
     model = osmo.Model.new()
 

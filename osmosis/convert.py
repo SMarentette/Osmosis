@@ -32,6 +32,10 @@ class Convert:
     HP_TO_W = 745.699872  # mechanical hp
     W_TO_HP = 1 / HP_TO_W
 
+    # temperature difference (delta) - offset cancels, scale ratio only
+    DELTA_F_TO_DELTA_C = 5 / 9
+    DELTA_C_TO_DELTA_F = 9 / 5
+
     # static pressure (in H2O at 60F)
     IN_H2O_TO_PA = 248.84
     PA_TO_IN_H2O = 1 / IN_H2O_TO_PA
@@ -81,6 +85,14 @@ class Convert:
     @staticmethod
     def f_to_c(value: float) -> float:
         return (value - 32) * 5 / 9
+
+    @staticmethod
+    def delta_f_to_delta_c(value: float) -> float:
+        return value * Convert.DELTA_F_TO_DELTA_C
+
+    @staticmethod
+    def delta_c_to_delta_f(value: float) -> float:
+        return value * Convert.DELTA_C_TO_DELTA_F
 
     @staticmethod
     def w_to_btu_per_hour(value: float) -> float:

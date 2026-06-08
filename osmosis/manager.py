@@ -10,21 +10,6 @@ if TYPE_CHECKING:
 
 T = TypeVar("T", bound="OsmObject")
 
-_ACRONYMS = {"Cop", "Dx", "Hvac", "Vav", "Doas", "Eer", "Eir", "Iplv"}
-_CONNECTOR_WORDS = {
-    "and",
-    "at",
-    "by",
-    "for",
-    "from",
-    "in",
-    "is",
-    "of",
-    "or",
-    "per",
-    "to",
-}
-
 
 class ComponentManager(Generic[T]):
     """
@@ -48,6 +33,8 @@ class ComponentManager(Generic[T]):
 
         Raises AttributeError if the SDK object lacks a matching setter.
         """
+        from .base import OsmObject
+
         kwargs = dict(kwargs)
         raw = self._create_raw(name=name, kwargs=kwargs)
 
@@ -55,6 +42,10 @@ class ComponentManager(Generic[T]):
             if name is not None:
                 raw.setName(name)
 
+            # Match kwargs against the setters that actually exist on the SDK
+            # object by normalizing both sides (lowercase, no underscores),
+            # rather than predicting OpenStudio's IDD-derived capitalization.
+            _, setters, autosizers = OsmObject._method_maps(raw)
             aliases = getattr(self._wrapper_cls, '_kwarg_aliases', {})
             for key, val in kwargs.items():
                 # Allow wrapper classes to hard-code the exact SDK setter name
@@ -68,17 +59,14 @@ class ComponentManager(Generic[T]):
                             continue
                     getattr(raw, setter)(val)
                     continue
-                setters = _snake_to_setter_candidates(key)
-                autosizers = _snake_to_autosizer_candidates(key)
-                autosizer = _first_existing(raw, autosizers)
-                if _is_autosize_value(val) and autosizer is not None:
-                    getattr(raw, autosizer)()
+                norm = OsmObject._normalize(key)
+                if _is_autosize_value(val) and norm in autosizers:
+                    getattr(raw, autosizers[norm])()
                     continue
-                setter = _first_existing(raw, setters)
+                setter = setters.get(norm)
                 if setter is None:
                     raise AttributeError(
-                        f"{self._os_cls.__name__} has no setter for kwarg '{key}' "
-                        f"(tried {', '.join(setters)}). "
+                        f"{self._os_cls.__name__} has no setter for kwarg '{key}'. "
                         f"Check the OpenStudio SDK docs for the correct method name."
                     )
                 getattr(raw, setter)(val)
@@ -158,41 +146,8 @@ class ComponentManager(Generic[T]):
             raise original_error
 
 
-def _snake_to_setter(snake: str) -> str:
-    """Convert snake_case kwarg to SDK setter name,
-    uppercasing known acronyms."""
-    return _snake_to_setter_candidates(snake)[0]
-
-
-def _snake_to_setter_candidates(snake: str) -> list[str]:
-    """Return likely SDK setter names for a snake_case kwarg.
-
-    OpenStudio's generated method names sometimes leave connector words
-    lowercase inside otherwise PascalCase names, such as
-    setSetpointatOutdoorLowTemperature or setNumberofPeopleSchedule.
-    """
-    return ["set" + candidate for candidate in _snake_to_pascal_candidates(snake)]
-
-
-def _snake_to_autosizer(snake: str) -> str:
-    """Convert snake_case kwarg to SDK autosize method name."""
-    return _snake_to_autosizer_candidates(snake)[0]
-
-
-def _snake_to_autosizer_candidates(snake: str) -> list[str]:
-    """Return likely SDK autosize method names for a snake_case kwarg."""
-    return ["autosize" + candidate for candidate in _snake_to_pascal_candidates(snake)]
-
-
 def _is_autosize_value(value) -> bool:
     return isinstance(value, str) and value.lower() == "autosize"
-
-
-def _first_existing(obj, names: list[str]) -> str | None:
-    for name in names:
-        if hasattr(obj, name):
-            return name
-    return None
 
 
 def _names_match(candidate, expected: str, *, case_sensitive: bool = True) -> bool:
@@ -203,29 +158,3 @@ def _names_match(candidate, expected: str, *, case_sensitive: bool = True) -> bo
     if case_sensitive:
         return candidate == expected
     return candidate.casefold() == expected.casefold()
-
-
-def _snake_to_pascal_candidates(snake: str) -> list[str]:
-    parts = snake.split("_")
-    candidates = [_pascalize(parts, lowercase_connectors=False)]
-
-    if any(part in _CONNECTOR_WORDS for part in parts[1:]):
-        connector_candidate = _pascalize(parts, lowercase_connectors=True)
-        if connector_candidate not in candidates:
-            candidates.append(connector_candidate)
-
-    return candidates
-
-
-def _pascalize(parts: list[str], lowercase_connectors: bool) -> str:
-    return "".join(
-        part
-        if lowercase_connectors and index > 0 and part in _CONNECTOR_WORDS
-        else _pascal_word(part)
-        for index, part in enumerate(parts)
-    )
-
-
-def _pascal_word(word: str) -> str:
-    capitalized = word.capitalize()
-    return word.upper() if capitalized in _ACRONYMS else capitalized

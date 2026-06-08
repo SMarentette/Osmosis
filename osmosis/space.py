@@ -1,6 +1,10 @@
 """Wrapper for openstudio.model.Space."""
+from __future__ import annotations
+
+import openstudio
+
 from .base import OsmObject
-from .registry import register_custom_wrapper
+from .registry import register_custom_wrapper, wrap
 
 
 @register_custom_wrapper("Space")
@@ -10,6 +14,142 @@ class Space(OsmObject):
     def area(self) -> float:
         """Floor area in square meters."""
         return self._os_obj.floorArea()
+
+    # ------------------------------------------------------------------
+    # Read-only load metrics (assigning to these raises AttributeError)
+    # ------------------------------------------------------------------
+
+    @property
+    def people_count(self) -> float:
+        """Design number of people in the space."""
+        return self._os_obj.numberOfPeople()
+
+    @property
+    def area_per_person(self) -> float:
+        """Floor area per person (m^2/person)."""
+        return self._os_obj.floorAreaPerPerson()
+
+    @property
+    def lighting_power_per_floor_area(self) -> float:
+        """Lighting power density (W/m^2)."""
+        return self._os_obj.lightingPowerPerFloorArea()
+
+    @property
+    def electric_equipment_power_per_floor_area(self) -> float:
+        """Electric equipment power density (W/m^2)."""
+        return self._os_obj.electricEquipmentPowerPerFloorArea()
+
+    @property
+    def outdoor_air(self) -> float:
+        """Total design outdoor air flow rate (m^3/s).
+
+        Computed from the assigned DesignSpecificationOutdoorAir together with
+        the space's people count, floor area and volume, honouring the spec's
+        Outdoor Air Method ("Flow/Person", "Flow/Area", "Flow/Zone",
+        "AirChanges/Hour", "Sum" or "Maximum").
+        """
+        spec = self._outdoor_air_spec()
+        if spec is None:
+            return 0.0
+
+        per_person = spec.outdoorAirFlowperPerson() * self._os_obj.numberOfPeople()
+        per_area = spec.outdoorAirFlowperFloorArea() * self._os_obj.floorArea()
+        per_zone = spec.outdoorAirFlowRate()
+        ach = spec.outdoorAirFlowAirChangesperHour() * self._os_obj.volume() / 3600.0
+        components = [per_person, per_area, per_zone, ach]
+
+        method = spec.outdoorAirMethod()
+        if method == "Flow/Person":
+            return per_person
+        if method == "Flow/Area":
+            return per_area
+        if method == "Flow/Zone":
+            return per_zone
+        if method == "AirChanges/Hour":
+            return ach
+        if method == "Maximum":
+            return max(components)
+        # "Sum" and any unexpected value fall back to the total.
+        return sum(components)
+
+    @property
+    def outdoor_air_per_person(self) -> float:
+        """Outdoor air flow per person (m^3/s-person), 0.0 when unspecified."""
+        spec = self._outdoor_air_spec()
+        return spec.outdoorAirFlowperPerson() if spec is not None else 0.0
+
+    @property
+    def outdoor_air_per_floor_area(self) -> float:
+        """Outdoor air flow per floor area (m^3/s-m^2), 0.0 when unspecified."""
+        spec = self._outdoor_air_spec()
+        return spec.outdoorAirFlowperFloorArea() if spec is not None else 0.0
+
+    # ------------------------------------------------------------------
+    # Load / specification definitions (getter + setter)
+    # ------------------------------------------------------------------
+
+    @property
+    def people_definition(self):
+        """PeopleDefinition for the space's first People load, or None."""
+        return self._load_definition("people", "peopleDefinition")
+
+    @people_definition.setter
+    def people_definition(self, definition) -> None:
+        self._set_load_definition(
+            "people", "setPeopleDefinition", openstudio.model.People, definition
+        )
+
+    @property
+    def lights_definition(self):
+        """LightsDefinition for the space's first Lights load, or None."""
+        return self._load_definition("lights", "lightsDefinition")
+
+    @lights_definition.setter
+    def lights_definition(self, definition) -> None:
+        self._set_load_definition(
+            "lights", "setLightsDefinition", openstudio.model.Lights, definition
+        )
+
+    @property
+    def electric_equipment_definition(self):
+        """ElectricEquipmentDefinition for the first ElectricEquipment load, or None."""
+        return self._load_definition(
+            "electricEquipment", "electricEquipmentDefinition"
+        )
+
+    @electric_equipment_definition.setter
+    def electric_equipment_definition(self, definition) -> None:
+        self._set_load_definition(
+            "electricEquipment",
+            "setElectricEquipmentDefinition",
+            openstudio.model.ElectricEquipment,
+            definition,
+        )
+
+    @property
+    def outdoor_air_definition(self):
+        """Assigned DesignSpecificationOutdoorAir, or None."""
+        return wrap(self._outdoor_air_spec())
+
+    @outdoor_air_definition.setter
+    def outdoor_air_definition(self, specification) -> None:
+        self._os_obj.setDesignSpecificationOutdoorAir(
+            OsmObject.unwrap(specification)
+        )
+
+    @property
+    def infiltration_definition(self):
+        """First SpaceInfiltrationDesignFlowRate assigned to the space, or None."""
+        loads = self._os_obj.spaceInfiltrationDesignFlowRates()
+        return wrap(loads[0]) if loads else None
+
+    @infiltration_definition.setter
+    def infiltration_definition(self, infiltration) -> None:
+        OsmObject.unwrap(infiltration).setSpace(self._os_obj)
+
+    # ------------------------------------------------------------------
+    # Misc
+    # ------------------------------------------------------------------
 
     def reset_space_type(self) -> None:
         """Clear the assigned space type."""
@@ -23,6 +163,38 @@ class Space(OsmObject):
         """Get the 2D polygon representation of the space."""
         raw_polygon = self._os_obj.floorPrint()
         return [(point.x(), point.y()) for point in raw_polygon]
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    def _outdoor_air_spec(self):
+        """Return the raw DesignSpecificationOutdoorAir, or None."""
+        return OsmObject._optional_value(
+            self._os_obj.designSpecificationOutdoorAir()
+        )
+
+    def _load_definition(self, loads_method: str, def_getter: str):
+        """Return the wrapped definition of the space's first matching load."""
+        loads = getattr(self._os_obj, loads_method)()
+        if not loads:
+            return None
+        return wrap(getattr(loads[0], def_getter)())
+
+    def _set_load_definition(
+        self, loads_method: str, def_setter: str, load_cls, definition
+    ) -> None:
+        """Point the space's first matching load at ``definition``.
+
+        When the space has no such load yet, a new one referencing the
+        definition is created and assigned to the space.
+        """
+        raw_def = OsmObject.unwrap(definition)
+        loads = getattr(self._os_obj, loads_method)()
+        if loads:
+            getattr(loads[0], def_setter)(raw_def)
+        else:
+            load_cls(raw_def).setSpace(self._os_obj)
 
     def _repr_html_(self) -> str:
         """Rich Jupyter display showing space details."""

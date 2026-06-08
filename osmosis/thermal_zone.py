@@ -6,6 +6,11 @@ from .registry import register_custom_wrapper
 @register_custom_wrapper('ThermalZone')
 class ThermalZone(OsmObject):
 
+    @property
+    def spaces(self) -> list:
+        """Wrapped spaces assigned to this thermal zone."""
+        return self._wrap_sdk_result(list(self._os_obj.spaces()))
+
     def add_space(self, space):
         """Add a space to this zone"""
         space.thermal_zone = self

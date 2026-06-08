@@ -22,10 +22,11 @@ class OsmObject:
     - Jupyter notebook HTML display support
     """
     __slots__ = ("_os_obj",)
-    _attr_cache: dict[tuple[type, str], str] = {}
-    _ACRONYMS: frozenset[str] = frozenset({
-        "cop", "eir", "hvac", "dx", "vav", "vrf", "chw", "hw", "id"
-    })
+    # Per-SDK-type maps from a normalized name (lowercased, no underscores) to
+    # the actual method name on the object. Built once per type from dir().
+    _getter_maps: dict[type, dict[str, str]] = {}
+    _setter_maps: dict[type, dict[str, str]] = {}
+    _autosize_maps: dict[type, dict[str, str]] = {}
 
     def __init__(self, os_obj: Any):
         """
@@ -149,57 +150,24 @@ class OsmObject:
         """
         Map attribute access to SDK getter methods.
 
-        Tries three patterns:
-        1. Camel case getter: space.X => space._os_obj.getX()
-        2. Direct method: space.X => space._os_obj.X()
-        3. Snake case to camelCase: space.x_y => space._os_obj.getXY()
-
-        Results are cached to avoid repeated lookups.
+        Rather than predicting the SDK's spelling from the snake_case name,
+        both sides are normalized (lowercased, underscores removed) and matched
+        against the methods that actually exist on the object. This sidesteps
+        OpenStudio's IDD-derived capitalization quirks (e.g. connector words
+        like "of"/"to"/"at" kept lowercase: setFractionofInputConvertedto...).
         """
         if name.startswith("_"):
             raise AttributeError(f"'{type(self).__name__}' "
                                  f"has no attribute '{name}'")
 
-        original_name = name
+        getters, _, _ = OsmObject._method_maps(self._os_obj)
+        method_name = getters.get(self._normalize(name))
+        if method_name is not None:
+            result = self._call_or_value(getattr(self._os_obj, method_name))
+            return self._unwrap(result, name)
 
-        # Check cache first
-        cache_key = (type(self._os_obj), name)
-        if cache_key in OsmObject._attr_cache:
-            cached_method = OsmObject._attr_cache[cache_key]
-            result = self._call_or_value(getattr(self._os_obj, cached_method))
-            return self._unwrap(result, original_name)
-
-        # Try camelCase getter: getX(), where X = attribute name
-        getter_name = f"get{name[0].upper()}{name[1:]}"
-        if hasattr(self._os_obj, getter_name):
-            OsmObject._attr_cache[cache_key] = getter_name
-            result = self._call_or_value(getattr(self._os_obj, getter_name))
-            return self._unwrap(result, original_name)
-
-        # Try snake_case to getCamelCase: x_y -> getXY
-        camel_name = self._snake_to_camel(name)
-        for candidate in self._snake_to_camel_candidates(name):
-            getter_camel_name = f"get{candidate[0].upper()}{candidate[1:]}"
-            if hasattr(self._os_obj, getter_camel_name):
-                OsmObject._attr_cache[cache_key] = getter_camel_name
-                result = self._call_or_value(getattr(self._os_obj, getter_camel_name))
-                return self._unwrap(result, original_name)
-
-        # Try direct method name
-        if hasattr(self._os_obj, name):
-            OsmObject._attr_cache[cache_key] = name
-            result = self._call_or_value(getattr(self._os_obj, name))
-            return self._unwrap(result, original_name)
-
-        # Try snake_case to camelCase: x_y -> xY
-        for candidate in self._snake_to_camel_candidates(name):
-            if hasattr(self._os_obj, candidate):
-                OsmObject._attr_cache[cache_key] = candidate
-                result = self._call_or_value(getattr(self._os_obj, candidate))
-                return self._unwrap(result, original_name)
-
-        if original_name.endswith("s"):
-            singular_result = self.__getattr__(original_name[:-1])
+        if name.endswith("s"):
+            singular_result = self.__getattr__(name[:-1])
             if singular_result is None:
                 return []
             if isinstance(singular_result, list):
@@ -211,41 +179,40 @@ class OsmObject:
 
     def __setattr__(self, name: str, value: Any) -> None:
         """
-        Map attribute setting to SDK setter methods
+        Map attribute setting to SDK setter methods.
 
-        Maps: space.X = value -> space._os_obj.setX(value)
-        Also supports: space.x_y = value -> space._os_obj.setXY(value)
+        Maps: space.x_y = value -> space._os_obj.setXY(value), matched by
+        normalizing both the attribute name and the object's real setter names
+        (see __getattr__ for why prediction is avoided). The string "autosize"
+        routes to an autosizeX() method when one exists.
         """
         if name.startswith("_"):
             object.__setattr__(self, name, value)
             return
 
         descriptor = getattr(type(self), name, None)
-        if hasattr(descriptor, "__set__"):
+        if descriptor is not None and hasattr(descriptor, "__set__"):
             descriptor.__set__(self, value)
             return
 
         if isinstance(value, OsmObject):
             value = value.raw
 
-        # If name contains "_", convert snake_case to camelCase
-        names = self._snake_to_camel_candidates(name) if "_" in name else [name]
+        _, setters, autosizers = OsmObject._method_maps(self._os_obj)
+        target = self._normalize(name)
 
-        for candidate in names:
-            # Try camelCase setter: setX(value) , where X = attribute name
-            setter_name = f"set{candidate[0].upper()}{candidate[1:]}"
-            autosizer_name = f"autosize{candidate[0].upper()}{candidate[1:]}"
+        if (
+            isinstance(value, str)
+            and value.lower() == "autosize"
+            and target in autosizers
+        ):
+            getattr(self._os_obj, autosizers[target])()
+            return
 
-            if (
-                isinstance(value, str)
-                and value.lower() == "autosize"
-                and hasattr(self._os_obj, autosizer_name)
-            ):
-                getattr(self._os_obj, autosizer_name)()
-                return
-            if hasattr(self._os_obj, setter_name):
-                getattr(self._os_obj, setter_name)(value)
-                return
+        setter_name = setters.get(target)
+        if setter_name is not None:
+            getattr(self._os_obj, setter_name)(value)
+            return
 
         raise AttributeError(f"Cannot set '{name}' on '{type(self).__name__}'")
 
@@ -265,6 +232,51 @@ class OsmObject:
             return None
         result = optional_result
         return OsmObject._wrap_sdk_result(result, attr_name)
+
+    @staticmethod
+    def _normalize(name: str) -> str:
+        """Casing/underscore-insensitive key used to match method names."""
+        return name.replace("_", "").lower()
+
+    @classmethod
+    def _method_maps(
+        cls, os_obj: Any
+    ) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+        """
+        Build (and cache) normalized name -> real method name maps for an object.
+
+        Three maps are returned: getters, setters (setX), and autosizers
+        (autosizeX). Keys are normalized with ``_normalize`` so a snake_case
+        attribute can be matched without reconstructing the SDK's exact casing.
+        Maps are built from ``dir(os_obj)`` and cached per concrete type.
+        """
+        os_type = type(os_obj)
+        getters = cls._getter_maps.get(os_type)
+        if getters is not None:
+            return getters, cls._setter_maps[os_type], cls._autosize_maps[os_type]
+
+        getters = {}
+        setters = {}
+        autosizers = {}
+        for attr in dir(os_obj):
+            if attr.startswith("_"):
+                continue
+            if attr.startswith("set") and len(attr) > 3 and attr[3].isupper():
+                setters.setdefault(attr[3:].lower(), attr)
+                continue
+            if attr.startswith("autosize") and len(attr) > 8 and attr[8].isupper():
+                autosizers.setdefault(attr[8:].lower(), attr)
+                continue
+            # Direct getter (e.g. spaces(), name()); registered first so a
+            # "get"-prefixed variant below can take precedence when both exist.
+            getters.setdefault(attr.lower(), attr)
+            if attr.startswith("get") and len(attr) > 3 and attr[3].isupper():
+                getters[attr[3:].lower()] = attr
+
+        cls._getter_maps[os_type] = getters
+        cls._setter_maps[os_type] = setters
+        cls._autosize_maps[os_type] = autosizers
+        return getters, setters, autosizers
 
     @staticmethod
     def _call_or_value(member: Any) -> Any:
@@ -357,48 +369,6 @@ class OsmObject:
     def _is_plural_attribute(name: str) -> bool:
         """Best-effort check for whether an attribute name expects a collection."""
         return name.endswith("s")
-
-    @staticmethod
-    def _snake_to_camel(snake_str: str) -> str:
-        """
-        Convert snake_case to camelCase.
-
-        Examples:
-            some_value => someValue
-            account_for_x => accountforX
-            setpoint_at_x => setpointatX
-        """
-        parts = snake_str.split('_')
-        connector_words = {"at", "for", "of", "to"}
-        return parts[0] + ''.join(
-            word if word in connector_words else word.capitalize()
-            for word in parts[1:]
-        )
-
-    @staticmethod
-    def _snake_to_camel_candidates(snake_str: str) -> list[str]:
-        candidates = [OsmObject._snake_to_camel(snake_str)]
-        connector_words = {
-            "and", "at", "by", "for", "from", "in", "is", "of", "or", "per", "to"
-        }
-        if any(f"_{word}_" in snake_str for word in connector_words):
-            parts = snake_str.split("_")
-            candidate = parts[0] + ''.join(
-                word if word in connector_words else word.capitalize()
-                for word in parts[1:]
-            )
-            if candidate not in candidates:
-                candidates.append(candidate)
-        # Generate acronym-aware candidate (e.g. reference_cop -> referenceCOP)
-        parts = snake_str.split("_")
-        if any(word in OsmObject._ACRONYMS for word in parts[1:]):
-            acronym_candidate = parts[0] + ''.join(
-                word.upper() if word in OsmObject._ACRONYMS else word.capitalize()
-                for word in parts[1:]
-            )
-            if acronym_candidate not in candidates:
-                candidates.append(acronym_candidate)
-        return candidates
 
     def __repr__(self) -> str:
         """

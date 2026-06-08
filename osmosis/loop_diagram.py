@@ -215,6 +215,13 @@ class LoopModel:
     supply_inlet: str = "Supply Inlet"
     supply_outlet: str = "Supply Outlet"
     demand_label: str = "Demand"
+    # Plant-loop parallel supply branches. When ``supply_branches`` is set the
+    # supply side is drawn as a splitter -> stacked branches -> mixer (with any
+    # common equipment in ``supply_pre`` / ``supply_post``); otherwise the
+    # linear ``supply`` chain is drawn.
+    supply_pre: list[CompInfo] = field(default_factory=list)
+    supply_branches: list[list[CompInfo]] = field(default_factory=list)
+    supply_post: list[CompInfo] = field(default_factory=list)
 
 
 def _supply_items(raw, *, include_oa: bool) -> tuple[list[CompInfo], list[CompInfo], bool]:
@@ -314,6 +321,79 @@ def _zone_terminal(zone):
     return None
 
 
+def _to_hvac(model_obj):
+    """Cast a ModelObject to HVACComponent, or return None."""
+    if model_obj is None:
+        return None
+    cast = getattr(model_obj, "to_HVACComponent", None)
+    if cast is None:
+        return None
+    try:
+        opt = cast()
+        return opt.get() if opt.is_initialized() else None
+    except (AttributeError, Exception):
+        return None
+
+
+def _strip_edge_nodes(comps, *, left=True, right=True):
+    """Drop boundary node objects adjacent to a splitter/mixer.
+
+    The splitter and mixer are themselves drawn as junction "X" marks, so the
+    connection nodes immediately touching them are redundant clutter.
+    """
+    comps = list(comps)
+    if left and comps and _is_node(comps[0]):
+        comps = comps[1:]
+    if right and comps and _is_node(comps[-1]):
+        comps = comps[:-1]
+    return comps
+
+
+def _branched_side(loop, side: str):
+    """Return ``(pre, branches, post)`` of raw components for a loop side.
+
+    ``pre``/``post`` are the common equipment before the splitter and after the
+    mixer; ``branches`` is one list per parallel branch. Returns
+    ``(None, [], [])`` when the side has fewer than two parallel branches, in
+    which case the caller should fall back to a single linear chain.
+    """
+    try:
+        splitter = getattr(loop, f"{side}Splitter")()
+        mixer = getattr(loop, f"{side}Mixer")()
+        outlets = list(splitter.outletModelObjects())
+    except (AttributeError, Exception):
+        return None, [], []
+
+    if len(outlets) < 2:
+        return None, [], []
+
+    def _trace(start, end):
+        a, b = _to_hvac(start), _to_hvac(end)
+        if a is None or b is None:
+            return []
+        try:
+            comps = getattr(loop, f"{side}Components")(a, b)
+        except (AttributeError, Exception):
+            return []
+        return [c for c in comps if not _is_mixer_splitter(c)]
+
+    try:
+        inlet_node = getattr(loop, f"{side}InletNode")()
+        outlet_node = getattr(loop, f"{side}OutletNode")()
+    except (AttributeError, Exception):
+        return None, [], []
+
+    pre = _strip_edge_nodes(_trace(inlet_node, splitter), left=False, right=True)
+    post = _strip_edge_nodes(_trace(mixer, outlet_node), left=True, right=False)
+
+    branches = []
+    for i in range(len(outlets)):
+        start = _optional_get(splitter.outletModelObject(i))
+        end = _optional_get(mixer.inletModelObject(i))
+        branches.append(_strip_edge_nodes(_trace(start, end)))
+    return pre, branches, post
+
+
 def extract_plant_loop(raw) -> LoopModel:
     def _chain(components) -> list[CompInfo]:
         items: list[CompInfo] = []
@@ -322,6 +402,9 @@ def extract_plant_loop(raw) -> LoopModel:
                 continue
             items.append(CompInfo.from_raw(comp))
         return items
+
+    def _wrap_branches(branches) -> list[list[CompInfo]]:
+        return [[CompInfo.from_raw(c) for c in branch] for branch in branches]
 
     managers: list[CompInfo] = []
     try:
@@ -335,12 +418,33 @@ def extract_plant_loop(raw) -> LoopModel:
     except (AttributeError, Exception):
         pass
 
+    # Supply side: render parallel branches when present, else a linear chain.
+    sup_pre, sup_branches, sup_post = _branched_side(raw, "supply")
+    if sup_pre is not None:
+        supply = []
+        supply_pre = [CompInfo.from_raw(c) for c in sup_pre]
+        supply_branches = _wrap_branches(sup_branches)
+        supply_post = [CompInfo.from_raw(c) for c in sup_post]
+    else:
+        supply = _chain(raw.supplyComponents())
+        supply_pre, supply_branches, supply_post = [], [], []
+
+    # Demand side: the existing branch renderer already stacks parallel paths.
+    _, dem_branches, _ = _branched_side(raw, "demand")
+    if dem_branches:
+        demand_branches = _wrap_branches(dem_branches)
+    else:
+        demand_branches = [_chain(raw.demandComponents())]
+
     return LoopModel(
         title=raw.nameString().strip() or "Plant Loop",
-        supply=_chain(raw.supplyComponents()),
-        demand_branches=[_chain(raw.demandComponents())],
+        supply=supply,
+        demand_branches=demand_branches,
         managers=managers,
         demand_label="Demand Side",
+        supply_pre=supply_pre,
+        supply_branches=supply_branches,
+        supply_post=supply_post,
     )
 
 
@@ -442,6 +546,8 @@ BAND = 118        # thickness of supply/demand bands of the racetrack
 SIDE = 96         # thickness of the left/right bands
 OA_H = 96         # height of the outdoor-air branch above the supply band
 PAD = 18          # outer padding around the whole figure
+CORNER_R = 16     # radius of the rounded pipe corners
+BRANCH_ROW_H = COMP_H + 22  # vertical pitch of stacked parallel branches
 
 
 def _esc(text: str) -> str:
@@ -482,6 +588,23 @@ class _Svg:
             f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
             f'class="pipe"/>'
         )
+
+    def corner(self, x: float, y: float, r: float, kind: str) -> None:
+        """Draw a rounded pipe corner whose right-angle vertex is at (x, y).
+
+        ``kind`` is one of ``tl``/``tr``/``bl``/``br`` (the rounded-rectangle
+        corner position). The arc joins the trimmed horizontal and vertical
+        pipe segments that meet at that corner.
+        """
+        if kind == "tl":      # horizontal exits right, vertical exits down
+            d = f"M {x:.1f} {y + r:.1f} A {r:.1f} {r:.1f} 0 0 1 {x + r:.1f} {y:.1f}"
+        elif kind == "tr":    # horizontal exits left, vertical exits down
+            d = f"M {x - r:.1f} {y:.1f} A {r:.1f} {r:.1f} 0 0 1 {x:.1f} {y + r:.1f}"
+        elif kind == "bl":    # horizontal exits right, vertical exits up
+            d = f"M {x + r:.1f} {y:.1f} A {r:.1f} {r:.1f} 0 0 1 {x:.1f} {y - r:.1f}"
+        else:                 # "br": horizontal exits left, vertical exits up
+            d = f"M {x:.1f} {y - r:.1f} A {r:.1f} {r:.1f} 0 0 1 {x - r:.1f} {y:.1f}"
+        self.add(f'<path d="{d}" class="pipe" fill="none"/>')
 
     def node(self, cx: float, cy: float, comp: CompInfo) -> None:
         self._register(comp)
@@ -625,9 +748,43 @@ def _item_width(comp: CompInfo, child_w: float) -> float:
     return COMP_W
 
 
+CHIP_W = 92        # width of inlet/outlet boundary chips
+BRANCH_CLEAR = 40  # horizontal clearance between a splitter/mixer and branches
+
+
+def _branch_chain_w(branches: list[list[CompInfo]]) -> float:
+    """Width of the widest parallel branch chain."""
+    max_len = max((len(b) for b in branches), default=1) or 1
+    return max_len * COMP_W + (max_len - 1) * H_GAP
+
+
+def _branched_span(pre, branches, post) -> float:
+    """Horizontal width consumed by a branched (splitter/mixer) side."""
+    return (
+        2 * CHIP_W
+        + (len(pre) + len(post)) * (COMP_W + H_GAP)
+        + 2 * NODE_D                      # splitter + mixer
+        + 2 * BRANCH_CLEAR                # clearance either side of branches
+        + _branch_chain_w(branches)
+        + 6 * H_GAP
+    )
+
+
+def _place_item(svg: "_Svg", comp: CompInfo, cx: float, cy: float, child_w=92) -> None:
+    """Draw a single component as a node, unitary group, or box."""
+    if comp.category == "node":
+        svg.node(cx, cy, comp)
+    elif comp.children:
+        svg.group(cx, cy, comp, child_w)
+    else:
+        svg.box(cx, cy, comp)
+
+
 def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
     svg = _Svg()
     child_w = 92
+
+    supply_branched = bool(model.supply_branches)
 
     # Build the ordered supply row (with inlet/outlet boundary chips).
     si = CompInfo.boundary(model.supply_inlet)
@@ -637,6 +794,9 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
     # Compute supply widths and total inner width.
     widths = [_item_width(c, child_w) for c in supply_row]
     supply_span = sum(widths) + H_GAP * (len(widths) - 1)
+    supply_req = _branched_span(
+        model.supply_pre, model.supply_branches, model.supply_post
+    ) if supply_branched else supply_span
 
     # Demand layout: splitter + stacked branches + mixer (drawn right->left).
     n_branches = len(model.demand_branches)
@@ -650,26 +810,29 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
         + H_GAP
     )
 
-    inner_w = max(supply_span, demand_inner, 360)
+    inner_w = max(supply_req, demand_inner, 360)
 
     oa_block = OA_H + 20 if model.has_oa else 0
     mgr_block = 78 if model.managers else 0
 
+    # Supply band grows to fit stacked parallel branches (plant loops).
+    n_sup_branches = len(model.supply_branches)
+    supply_band_h = (
+        max(BAND, n_sup_branches * BRANCH_ROW_H + 40) if supply_branched else BAND
+    )
+
     # Vertical bands.
-    top_y = PAD + oa_block + BAND / 2          # supply pipe center
-    branch_area_h = max(1, n_branches) * (COMP_H + 22)
-    demand_band_h = max(BAND, branch_area_h + 40)
-    # demand pipe center (splitter/mixer line) sits in the middle of band
-    total_w = PAD * 2 + SIDE * 2 + inner_w
-    bottom_y = PAD + oa_block + BAND + (inner_w and 0) + 140  # placeholder, set below
+    band_top = PAD + oa_block
+    top_y = band_top + supply_band_h / 2       # supply pipe center
+    demand_band_h = max(BAND, n_branches * BRANCH_ROW_H + 40)
 
     # Lay out vertically: supply band, hollow middle, demand band.
     middle_h = 70 + mgr_block
-    band_top = PAD + oa_block
-    demand_band_top = band_top + BAND + middle_h
+    demand_band_top = band_top + supply_band_h + middle_h
     bottom_y = demand_band_top + demand_band_h / 2
     total_h = demand_band_top + demand_band_h + PAD
 
+    total_w = PAD * 2 + SIDE * 2 + inner_w
     left_x = PAD + SIDE / 2
     right_x = total_w - PAD - SIDE / 2
     inner_left = PAD + SIDE
@@ -685,9 +848,9 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
         f'rx="34" class="band-outer"/>'
     )
     hole_x = inner_left
-    hole_y = band_top + BAND
+    hole_y = band_top + supply_band_h
     hole_w = inner_right - inner_left
-    hole_h = demand_band_top - (band_top + BAND)
+    hole_h = demand_band_top - hole_y
     if hole_h > 4 and hole_w > 4:
         svg.add(
             f'<rect x="{hole_x:.1f}" y="{hole_y:.1f}" width="{hole_w:.1f}" '
@@ -709,28 +872,35 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
         )
 
     # --- supply piping + components ---
-    span_start = inner_left + (inner_w - supply_span) / 2
-    svg.pipe(left_x, top_y, span_start, top_y)
-    x_cursor = span_start
-    centers: list[float] = []
-    for w in widths:
-        centers.append(x_cursor + w / 2)
-        x_cursor += w + H_GAP
-    # connect along the row
-    svg.pipe(span_start, top_y, span_start + supply_span, top_y)
-    svg.pipe(span_start + supply_span, top_y, right_x, top_y)
-
     oa_cx = None
-    for comp, cx, w in zip(supply_row, centers, widths):
-        if comp.category == "node":
-            svg.node(cx, top_y, comp)
-        elif comp.category == "oa":
-            oa_cx = cx
-            svg.box(cx, top_y, comp)
-        elif comp.children:
-            svg.group(cx, top_y, comp, child_w)
-        else:
-            svg.box(cx, top_y, comp)
+    so_cx = right_x - CORNER_R
+    if supply_branched:
+        so_cx = _render_supply_branched(
+            svg, model, left_x, right_x, inner_left, inner_right, top_y
+        )
+    else:
+        span_start = inner_left + (inner_w - supply_span) / 2
+        svg.pipe(left_x + CORNER_R, top_y, span_start, top_y)
+        x_cursor = span_start
+        centers: list[float] = []
+        for w in widths:
+            centers.append(x_cursor + w / 2)
+            x_cursor += w + H_GAP
+        # connect along the row
+        svg.pipe(span_start, top_y, span_start + supply_span, top_y)
+        svg.pipe(span_start + supply_span, top_y, right_x - CORNER_R, top_y)
+
+        for comp, cx, w in zip(supply_row, centers, widths):
+            if comp.category == "node":
+                svg.node(cx, top_y, comp)
+            elif comp.category == "oa":
+                oa_cx = cx
+                svg.box(cx, top_y, comp)
+            elif comp.children:
+                svg.group(cx, top_y, comp, child_w)
+            else:
+                svg.box(cx, top_y, comp)
+        so_cx = centers[-1]
 
     # --- outdoor air branch (rises above the OA mixer, feeds into it) ---
     if model.has_oa and oa_cx is not None:
@@ -738,14 +908,13 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
 
     # --- managers (float in hollow middle, dashed link to supply outlet) ---
     if model.managers:
-        my = band_top + BAND + 6 + COMP_H / 2
+        my = band_top + supply_band_h + 6 + COMP_H / 2
         mgr_w = 176
         mx = inner_right - mgr_w / 2 - 8
         gap = 10
         for i, mgr in enumerate(model.managers):
             cxx = mx - i * (mgr_w + gap)
             svg.box(cxx, my, mgr, w=mgr_w, h=COMP_H)
-        so_cx = centers[-1]
         svg.add(
             f'<line x1="{so_cx:.1f}" y1="{top_y + COMP_H / 2:.1f}" '
             f'x2="{mx:.1f}" y2="{my - COMP_H / 2:.1f}" class="ctrl-link"/>'
@@ -753,11 +922,18 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
 
     # --- demand: splitter / branches / mixer (right -> left) ---
     if model.demand_branches and any(model.demand_branches):
-        _render_demand(svg, model, inner_left, inner_right, bottom_y, demand_band_h)
+        _render_demand(
+            svg, model, inner_left, inner_right, bottom_y, demand_band_h,
+            left_x, right_x,
+        )
 
-    # --- closing verticals ---
-    svg.pipe(right_x, top_y, right_x, bottom_y)
-    svg.pipe(left_x, top_y, left_x, bottom_y)
+    # --- closing verticals + rounded corners ---
+    svg.pipe(left_x, top_y + CORNER_R, left_x, bottom_y - CORNER_R)
+    svg.pipe(right_x, top_y + CORNER_R, right_x, bottom_y - CORNER_R)
+    svg.corner(left_x, top_y, CORNER_R, "tl")
+    svg.corner(right_x, top_y, CORNER_R, "tr")
+    svg.corner(left_x, bottom_y, CORNER_R, "bl")
+    svg.corner(right_x, bottom_y, CORNER_R, "br")
 
     body = "\n".join(svg.parts)
     svg_str = (
@@ -802,7 +978,108 @@ def _render_oa(svg: _Svg, model: LoopModel, oa_cx, band_top, top_y):
     svg.box(relief_x, oa_y, relief, w=cw, h=48)
 
 
-def _render_demand(svg: _Svg, model: LoopModel, inner_left, inner_right, bottom_y, band_h):
+def _render_supply_branched(
+    svg: _Svg, model: LoopModel, left_x, right_x, inner_left, inner_right, top_y,
+) -> float:
+    """Draw a plant supply side as splitter -> stacked branches -> mixer.
+
+    Flow runs left -> right: Supply Inlet, any common ``supply_pre`` equipment,
+    the splitter, the parallel branches, the mixer, any common ``supply_post``
+    equipment, and the Supply Outlet. Returns the x center of the supply-outlet
+    chip (used to anchor the setpoint-manager link).
+    """
+    branches = model.supply_branches
+    n = len(branches)
+    pre, post = model.supply_pre, model.supply_post
+    si = CompInfo.boundary(model.supply_inlet)
+    so = CompInfo.boundary(model.supply_outlet)
+    splitter = CompInfo(
+        cid="ss" + uuid.uuid4().hex[:10], name="", type_label="Splitter",
+        idd="", category="junction", fields=[],
+    )
+    mixer = CompInfo(
+        cid="sm" + uuid.uuid4().hex[:10], name="", type_label="Mixer",
+        idd="", category="junction", fields=[],
+    )
+
+    y = top_y
+    chain_w = _branch_chain_w(branches)
+    # Actual width the spine will consume, used to center it in the inner area.
+    content = (
+        2 * CHIP_W
+        + (len(pre) + len(post)) * (COMP_W + H_GAP)
+        + NODE_D + 3 * BRANCH_CLEAR
+        + chain_w
+        + H_GAP
+    )
+    avail = inner_right - inner_left
+    start = inner_left + max(0.0, (avail - content) / 2)
+
+    # Supply inlet chip, fed from the left rounded corner.
+    si_x = start + CHIP_W / 2
+    svg.pipe(left_x + CORNER_R, y, si_x - CHIP_W / 2, y)
+    svg.box(si_x, y, si, w=CHIP_W, h=46)
+    prev_right = si_x + CHIP_W / 2
+
+    # Common pre-splitter equipment (e.g. the loop pump).
+    for comp in pre:
+        cx = prev_right + H_GAP + COMP_W / 2
+        svg.pipe(prev_right, y, cx - COMP_W / 2, y)
+        _place_item(svg, comp, cx, y)
+        prev_right = cx + COMP_W / 2
+
+    split_x = prev_right + BRANCH_CLEAR + NODE_D / 2
+    svg.pipe(prev_right, y, split_x, y)
+
+    branch_left = split_x + BRANCH_CLEAR
+    branch_right = branch_left + chain_w
+    mix_x = branch_right + BRANCH_CLEAR + NODE_D / 2
+
+    # Stack the parallel branches vertically, centered on the supply pipe.
+    total = n * BRANCH_ROW_H
+    first_y = y - total / 2 + BRANCH_ROW_H / 2
+    for bi, branch in enumerate(branches):
+        by = first_y + bi * BRANCH_ROW_H
+        svg.pipe(split_x, y, split_x, by)
+        svg.pipe(mix_x, by, mix_x, y)
+        items = branch
+        if items:
+            count = len(items)
+            w = COMP_W
+            cw = count * w + (count - 1) * H_GAP
+            cstart = branch_left + (chain_w - cw) / 2 + w / 2
+            cs = [cstart + i * (w + H_GAP) for i in range(count)]
+            svg.pipe(split_x, by, cs[0] - w / 2, by)
+            for i in range(count - 1):
+                svg.pipe(cs[i] + w / 2, by, cs[i + 1] - w / 2, by)
+            svg.pipe(cs[-1] + w / 2, by, mix_x, by)
+            for comp, cx in zip(items, cs):
+                _place_item(svg, comp, cx, by)
+        else:
+            svg.pipe(split_x, by, mix_x, by)
+
+    svg.node(split_x, y, splitter)
+    svg.node(mix_x, y, mixer)
+    prev_right = mix_x
+
+    # Common post-mixer equipment.
+    for comp in post:
+        cx = prev_right + H_GAP + COMP_W / 2
+        svg.pipe(prev_right, y, cx - COMP_W / 2, y)
+        _place_item(svg, comp, cx, y)
+        prev_right = cx + COMP_W / 2
+
+    so_x = prev_right + H_GAP + CHIP_W / 2
+    svg.pipe(prev_right, y, so_x - CHIP_W / 2, y)
+    svg.box(so_x, y, so, w=CHIP_W, h=46)
+    svg.pipe(so_x + CHIP_W / 2, y, right_x - CORNER_R, y)
+    return so_x
+
+
+def _render_demand(
+    svg: _Svg, model: LoopModel, inner_left, inner_right, bottom_y, band_h,
+    left_x, right_x,
+):
     branches = model.demand_branches
     n = len(branches)
     splitter = CompInfo(
@@ -829,8 +1106,9 @@ def _render_demand(svg: _Svg, model: LoopModel, inner_left, inner_right, bottom_
 
     svg.pipe(di_x - 44, bottom_y, split_x + NODE_D / 2, bottom_y)
     svg.pipe(mix_x - NODE_D / 2, bottom_y, do_x + 44, bottom_y)
-    svg.pipe(inner_right, bottom_y, di_x + 44, bottom_y)
-    svg.pipe(do_x - 44, bottom_y, inner_left, bottom_y)
+    # connect the demand inlet/outlet out to the rounded side corners
+    svg.pipe(right_x - CORNER_R, bottom_y, di_x + 44, bottom_y)
+    svg.pipe(do_x - 44, bottom_y, left_x + CORNER_R, bottom_y)
 
     branch_left = mix_x + 40
     branch_right = split_x - 40
