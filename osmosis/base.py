@@ -1,7 +1,9 @@
 """Base wrapper for all OpenStudio model objects"""
 
 from __future__ import annotations
-from typing import Any
+from typing import Any, TypeVar
+
+_T = TypeVar("_T", bound="OsmObject")
 
 
 class NameString(str):
@@ -48,6 +50,12 @@ class OsmObject:
     def raw(self) -> Any:
         """Return the underlying SWIG object"""
         return self._os_obj
+
+    def cast(self, cls: type[_T]) -> _T:
+        """Return self typed as *cls*; raises TypeError when types don't match."""
+        if not isinstance(self, cls):
+            raise TypeError(f"{type(self).__name__!r} is not a {cls.__name__!r}")
+        return self
 
     def add_to_node(self, node) -> "OsmObject":
         """Connect this component to a loop node. Returns self for chaining."""

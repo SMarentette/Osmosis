@@ -222,13 +222,17 @@ class LoopModel:
     supply_pre: list[CompInfo] = field(default_factory=list)
     supply_branches: list[list[CompInfo]] = field(default_factory=list)
     supply_post: list[CompInfo] = field(default_factory=list)
+    oa_node: CompInfo | None = None      # actual outdoor-air inlet node
+    relief_node: CompInfo | None = None  # actual relief outlet node
 
 
-def _supply_items(raw, *, include_oa: bool) -> tuple[list[CompInfo], list[CompInfo], bool]:
-    """Return (supply_items, oa_components, has_oa) for an air loop."""
+def _supply_items(raw, *, include_oa: bool) -> tuple[list[CompInfo], list[CompInfo], bool, CompInfo | None, CompInfo | None]:
+    """Return (supply_items, oa_components, has_oa, oa_node, relief_node) for an air loop."""
     supply: list[CompInfo] = []
     oa_components: list[CompInfo] = []
     has_oa = False
+    oa_node: CompInfo | None = None
+    relief_node: CompInfo | None = None
 
     for comp in raw.supplyComponents():
         if _is_mixer_splitter(comp):
@@ -237,6 +241,34 @@ def _supply_items(raw, *, include_oa: bool) -> tuple[list[CompInfo], list[CompIn
             has_oa = True
             if include_oa:
                 oa_raw = _cast(comp, "AirLoopHVACOutdoorAirSystem")
+                try:
+                    raw_oa = _optional_get(oa_raw.outboardOANode())
+                    if raw_oa is not None:
+                        label = raw_oa.nameString().strip() or "Outdoor Air"
+                        oa_node = CompInfo(
+                            cid="b" + uuid.uuid4().hex[:10],
+                            name="",
+                            type_label=label,
+                            idd=_idd_type(raw_oa),
+                            category="boundary",
+                            fields=_component_fields(raw_oa),
+                        )
+                except (AttributeError, Exception):
+                    pass
+                try:
+                    raw_relief = _optional_get(oa_raw.outboardReliefNode())
+                    if raw_relief is not None:
+                        label = raw_relief.nameString().strip() or "Relief Air"
+                        relief_node = CompInfo(
+                            cid="b" + uuid.uuid4().hex[:10],
+                            name="",
+                            type_label=label,
+                            idd=_idd_type(raw_relief),
+                            category="boundary",
+                            fields=_component_fields(raw_relief),
+                        )
+                except (AttributeError, Exception):
+                    pass
                 try:
                     for oc in oa_raw.oaComponents():
                         # Skip nodes and the mixer itself; the mixer is drawn
@@ -257,11 +289,11 @@ def _supply_items(raw, *, include_oa: bool) -> tuple[list[CompInfo], list[CompIn
             continue
         supply.append(CompInfo.from_raw(comp))
 
-    return supply, oa_components, has_oa
+    return supply, oa_components, has_oa, oa_node, relief_node
 
 
 def extract_air_loop(raw, *, minimize_demand: bool = False) -> LoopModel:
-    supply, oa_components, has_oa = _supply_items(raw, include_oa=True)
+    supply, oa_components, has_oa, oa_node, relief_node = _supply_items(raw, include_oa=True)
 
     managers: list[CompInfo] = []
     try:
@@ -300,6 +332,8 @@ def extract_air_loop(raw, *, minimize_demand: bool = False) -> LoopModel:
         has_oa=has_oa,
         managers=managers,
         demand_label="Thermal Zones",
+        oa_node=oa_node,
+        relief_node=relief_node,
     )
 
 
@@ -953,8 +987,8 @@ def _render_oa(svg: _Svg, model: LoopModel, oa_cx, band_top, top_y):
     items = model.oa_components
     oa_y = band_top - OA_H / 2 - 4
     drop_x = oa_cx
-    src = CompInfo.boundary("Outdoor Air")
-    relief = CompInfo.boundary("Relief Air")
+    src = model.oa_node or CompInfo.boundary("Outdoor Air")
+    relief = model.relief_node or CompInfo.boundary("Relief Air")
 
     # Equipment chain sits to the left of the drop point.
     cw = 100

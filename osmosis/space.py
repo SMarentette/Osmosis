@@ -151,6 +151,15 @@ class Space(OsmObject):
     # Misc
     # ------------------------------------------------------------------
 
+    @property
+    def space_type(self):
+        """Assigned SpaceType, or None when no space type is set."""
+        return wrap(OsmObject._optional_value(self._os_obj.spaceType()))
+
+    @space_type.setter
+    def space_type(self, space_type) -> None:
+        self._os_obj.setSpaceType(OsmObject.unwrap(space_type))
+
     def reset_space_type(self) -> None:
         """Clear the assigned space type."""
         self._os_obj.resetSpaceType()
