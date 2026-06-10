@@ -9,6 +9,65 @@ from .registry import register_custom_wrapper, wrap, wrap_collection
 from .mermaid import MermaidDiagram, build_mermaid_diagram, _idd_type, _is_oa_system, _cast
 
 
+def _attach_erv_to_oa_system(
+    raw_oa_system,
+    reference_node,
+    sensible_effectiveness: float,
+    latent_effectiveness: float,
+    label: str,
+):
+    """Create an ERV on an OA system's outboard OA node with a pretreat SPM.
+
+    ``reference_node`` is the supply node whose setpoint the
+    SetpointManagerOutdoorAirPretreat tracks. Returns the raw heat exchanger.
+    """
+    raw_model = raw_oa_system.model()
+    erv = openstudio.model.HeatExchangerAirToAirSensibleAndLatent(raw_model)
+    erv.setName(f"{label} ERV")
+    erv.setAvailabilitySchedule(raw_model.alwaysOnDiscreteSchedule())
+    erv.autosizeNominalSupplyAirFlowRate()
+    erv.setHeatExchangerType("Rotary")
+    erv.setEconomizerLockout(True)
+    erv.setSupplyAirOutletTemperatureControl(False)
+    erv.setFrostControlType("None")
+    erv.setNominalElectricPower(0.0)
+    erv.setSensibleEffectivenessat100HeatingAirFlow(sensible_effectiveness)
+    erv.setSensibleEffectivenessat100CoolingAirFlow(sensible_effectiveness)
+    erv.setLatentEffectivenessat100HeatingAirFlow(latent_effectiveness)
+    erv.setLatentEffectivenessat100CoolingAirFlow(latent_effectiveness)
+
+    if openstudio.VersionString(openstudio.openStudioVersion()) >= (
+        openstudio.VersionString("3.8.0")
+    ):
+        erv.assignHistoricalEffectivenessCurves()
+
+    oa_node = raw_oa_system.outboardOANode()
+    if not oa_node.is_initialized() or not erv.addToNode(oa_node.get()):
+        erv.remove()
+        raise ValueError("OpenStudio rejected adding the ERV to the OA system.")
+
+    # The pretreat SPM references the mixed/return air streams, which only
+    # exist once the OA system sits on an air loop. A standalone OA system
+    # (e.g. one backing a DOAS) has neither, so the SPM is skipped.
+    mixed_air = raw_oa_system.mixedAirModelObject()
+    return_air = raw_oa_system.returnAirModelObject()
+    if mixed_air.is_initialized() and return_air.is_initialized():
+        spm_preheat = openstudio.model.SetpointManagerOutdoorAirPretreat(raw_model)
+        spm_preheat.setName(f"{label} OA Preheat SPM")
+        spm_preheat.setReferenceSetpointNode(reference_node)
+        spm_preheat.setMixedAirStreamNode(mixed_air.get().to_Node().get())
+        spm_preheat.setOutdoorAirStreamNode(raw_oa_system.outboardOANode().get())
+        spm_preheat.setReturnAirStreamNode(return_air.get().to_Node().get())
+        oa_after_erv = raw_oa_system.outdoorAirModelObject().get().to_Node().get()
+        if not spm_preheat.addToNode(oa_after_erv):
+            spm_preheat.remove()
+            raise ValueError(
+                "OpenStudio rejected adding the OA preheat setpoint manager."
+            )
+
+    return erv
+
+
 @register_custom_wrapper("AirLoopHVAC")
 class AirLoopHVAC(OsmObject):
     
@@ -160,45 +219,13 @@ class AirLoopHVAC(OsmObject):
             raw_oa_system = raw_new_oa
 
         loop_name = name or self.name or "Air Loop"
-        erv = openstudio.model.HeatExchangerAirToAirSensibleAndLatent(raw_model)
-        erv.setName(f"{loop_name} ERV")
-        erv.setAvailabilitySchedule(raw_model.alwaysOnDiscreteSchedule())
-        erv.autosizeNominalSupplyAirFlowRate()
-        erv.setHeatExchangerType("Rotary")
-        erv.setEconomizerLockout(True)
-        erv.setSupplyAirOutletTemperatureControl(False)
-        erv.setFrostControlType("None")
-        erv.setNominalElectricPower(0.0)
-        erv.setSensibleEffectivenessat100HeatingAirFlow(sensible_effectiveness)
-        erv.setSensibleEffectivenessat100CoolingAirFlow(sensible_effectiveness)
-        erv.setLatentEffectivenessat100HeatingAirFlow(latent_effectiveness)
-        erv.setLatentEffectivenessat100CoolingAirFlow(latent_effectiveness)
-
-        if openstudio.VersionString(openstudio.openStudioVersion()) >= (
-            openstudio.VersionString("3.8.0")
-        ):
-            erv.assignHistoricalEffectivenessCurves()
-
-        oa_node = raw_oa_system.outboardOANode()
-        if not oa_node.is_initialized() or not erv.addToNode(oa_node.get()):
-            erv.remove()
-            raise ValueError("OpenStudio rejected adding the ERV to the OA system.")
-
-        spm_preheat = openstudio.model.SetpointManagerOutdoorAirPretreat(raw_model)
-        spm_preheat.setName(f"{loop_name} OA Preheat SPM")
-        spm_preheat.setReferenceSetpointNode(self._os_obj.supplyOutletNode())
-        spm_preheat.setMixedAirStreamNode(
-            raw_oa_system.mixedAirModelObject().get().to_Node().get()
+        erv = _attach_erv_to_oa_system(
+            raw_oa_system,
+            self._os_obj.supplyOutletNode(),
+            sensible_effectiveness,
+            latent_effectiveness,
+            loop_name,
         )
-        spm_preheat.setOutdoorAirStreamNode(raw_oa_system.outboardOANode().get())
-        spm_preheat.setReturnAirStreamNode(
-            raw_oa_system.returnAirModelObject().get().to_Node().get()
-        )
-        oa_after_erv = raw_oa_system.outdoorAirModelObject().get().to_Node().get()
-        if not spm_preheat.addToNode(oa_after_erv):
-            spm_preheat.remove()
-            raise ValueError("OpenStudio rejected adding the OA preheat setpoint manager.")
-
         return wrap(erv)
 
     def _outdoor_air_system_raw(self):
@@ -206,6 +233,19 @@ class AirLoopHVAC(OsmObject):
             if _is_oa_system(comp):
                 return _cast(comp, "AirLoopHVACOutdoorAirSystem")
         return None
+
+    @property
+    def dedicated_outdoor_air_system(self):
+        """The DOAS feeding this loop's OA system, or None when not connected."""
+        opt = self._os_obj.airLoopHVACDedicatedOutdoorAirSystem()
+        if not opt.is_initialized():
+            return None
+        return wrap(opt.get())
+
+    @property
+    def doas(self):
+        """Short alias for :attr:`dedicated_outdoor_air_system`."""
+        return self.dedicated_outdoor_air_system
 
     def add_manager(self, *managers, node=None) -> "AirLoopHVAC":
         """Add setpoint managers to the supply outlet node.

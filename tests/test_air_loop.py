@@ -393,7 +393,8 @@ def test_loop_diagram_renders_well_formed_svg_with_loop_regions():
     assert "<svg" in svg
     assert "Supply Inlet" in svg and "Supply Outlet" in svg
     assert "Demand Inlet" in svg and "Demand Outlet" in svg
-    assert "Outdoor Air" in svg and "Relief Air" in svg
+    # The OA branch chips show the actual node names.
+    assert "Outboard OA Node" in svg and "Relief Node" in svg
     assert "Supply Equipment" in svg
     assert "Supply Fan" in svg  # the fan's name renders on its box
     assert diagram._info  # per-component data is captured for interactivity

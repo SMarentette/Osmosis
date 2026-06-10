@@ -48,6 +48,9 @@ from .coil_heating_dx_single_speed import CoilHeatingDXSingleSpeed
 from .coil_heating_electric import CoilHeatingElectric
 from .water_coil import CoilCoolingWater, CoilHeatingWater
 from .air_loop_hvac_unitary_system import AirLoopHVACUnitarySystem
+from .air_loop_hvac_dedicated_outdoor_air_system import (
+    AirLoopHVACDedicatedOutdoorAirSystem,
+)
 from .schedules import create_daily_schedule, create_ruleset_schedule
 
 # Suppress SWIG memory leak warnings
@@ -96,6 +99,7 @@ __all__ = [
     "CoilCoolingWater",
     "CoilHeatingWater",
     "AirLoopHVACUnitarySystem",
+    "AirLoopHVACDedicatedOutdoorAirSystem",
     "create_daily_schedule",
     "create_ruleset_schedule",
     "wrap",

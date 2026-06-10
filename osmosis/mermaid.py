@@ -22,7 +22,7 @@ def _is_mixer_splitter(raw) -> bool:
 
 
 def _is_oa_system(raw) -> bool:
-    return "OutdoorAirSystem" in _idd_type(raw)
+    return _idd_type(raw) == "OS:AirLoopHVAC:OutdoorAirSystem"
 
 
 def _is_unitary_system(raw) -> bool:
@@ -36,6 +36,7 @@ def _is_erv(raw) -> bool:
 _LABEL_MAP = {
     "OS:AirLoopHVAC:OutdoorAirSystem": "OA System",
     "OS:AirLoopHVAC:UnitarySystem": "Unitary System",
+    "OS:AirLoopHVAC:DedicatedOutdoorAirSystem": "DOAS",
     "OS:HeatExchanger:AirToAir:SensibleAndLatent": "ERV",
 }
 

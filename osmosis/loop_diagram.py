@@ -92,8 +92,12 @@ def _category(raw) -> str:
     idd = _idd_type(raw)
     if _is_node(raw):
         return "node"
+    if "DedicatedOutdoorAirSystem" in idd:
+        return "doas"
     if _is_oa_system(raw):
         return "oa"
+    if idd == "OS:AirLoopHVAC":
+        return "airloop"
     if _is_unitary_system(raw):
         return "unitary"
     if "Mixer" in idd or "Splitter" in idd:
@@ -130,6 +134,8 @@ _ACCENT = {
     "node": "#64748b",
     "boundary": "#475569",
     "oa": "#0e7490",
+    "doas": "#0369a1",
+    "airloop": "#1e40af",
     "unitary": "#7c3aed",
     "junction": "#64748b",
     "erv": "#0891b2",
@@ -215,6 +221,8 @@ class LoopModel:
     supply_inlet: str = "Supply Inlet"
     supply_outlet: str = "Supply Outlet"
     demand_label: str = "Demand"
+    demand_inlet: str = "Demand Inlet"
+    demand_outlet: str = "Demand Outlet"
     # Plant-loop parallel supply branches. When ``supply_branches`` is set the
     # supply side is drawn as a splitter -> stacked branches -> mixer (with any
     # common equipment in ``supply_pre`` / ``supply_post``); otherwise the
@@ -234,6 +242,12 @@ def _supply_items(raw, *, include_oa: bool) -> tuple[list[CompInfo], list[CompIn
     oa_node: CompInfo | None = None
     relief_node: CompInfo | None = None
 
+    # A DOAS serving this loop replaces the bare outdoor-air inlet node.
+    try:
+        raw_doas = _optional_get(raw.airLoopHVACDedicatedOutdoorAirSystem())
+    except (AttributeError, Exception):
+        raw_doas = None
+
     for comp in raw.supplyComponents():
         if _is_mixer_splitter(comp):
             continue
@@ -241,20 +255,23 @@ def _supply_items(raw, *, include_oa: bool) -> tuple[list[CompInfo], list[CompIn
             has_oa = True
             if include_oa:
                 oa_raw = _cast(comp, "AirLoopHVACOutdoorAirSystem")
-                try:
-                    raw_oa = _optional_get(oa_raw.outboardOANode())
-                    if raw_oa is not None:
-                        label = raw_oa.nameString().strip() or "Outdoor Air"
-                        oa_node = CompInfo(
-                            cid="b" + uuid.uuid4().hex[:10],
-                            name="",
-                            type_label=label,
-                            idd=_idd_type(raw_oa),
-                            category="boundary",
-                            fields=_component_fields(raw_oa),
-                        )
-                except (AttributeError, Exception):
-                    pass
+                if raw_doas is not None:
+                    oa_node = CompInfo.from_raw(raw_doas, category="doas")
+                else:
+                    try:
+                        raw_oa = _optional_get(oa_raw.outboardOANode())
+                        if raw_oa is not None:
+                            label = raw_oa.nameString().strip() or "Outdoor Air"
+                            oa_node = CompInfo(
+                                cid="b" + uuid.uuid4().hex[:10],
+                                name="",
+                                type_label=label,
+                                idd=_idd_type(raw_oa),
+                                category="boundary",
+                                fields=_component_fields(raw_oa),
+                            )
+                    except (AttributeError, Exception):
+                        pass
                 try:
                     raw_relief = _optional_get(oa_raw.outboardReliefNode())
                     if raw_relief is not None:
@@ -353,6 +370,57 @@ def _zone_terminal(zone):
         if isinstance(result, (list, tuple)) and result:
             return result[0]
     return None
+
+
+def extract_doas(raw) -> LoopModel:
+    """Extract a renderable model from an AirLoopHVACDedicatedOutdoorAirSystem.
+
+    The outdoor-air treatment chain renders as the supply side; the air loops
+    served render as stacked demand branches. Treated outdoor air leaves the
+    supply outlet to the loops and relief air returns along the left side.
+    """
+    oa_raw = raw.airLoopHVACOutdoorAirSystem()
+
+    inlet_label = "Outdoor Air"
+    outlet_label = "Supply Outlet"
+    comps = list(oa_raw.oaComponents())
+    if comps and _is_node(comps[0]):
+        inlet_label = comps[0].nameString().strip() or inlet_label
+        comps = comps[1:]
+
+    managers: list[CompInfo] = []
+    for comp in comps:
+        if not _is_node(comp):
+            continue
+        try:
+            for spm in _cast(comp, "Node").setpointManagers():
+                managers.append(CompInfo.from_raw(spm, category="manager"))
+        except (AttributeError, Exception):
+            pass
+
+    # The node touching the OA system port becomes the supply outlet chip.
+    if comps and _is_node(comps[-1]):
+        outlet_label = comps[-1].nameString().strip() or outlet_label
+        comps = comps[:-1]
+
+    supply = [CompInfo.from_raw(comp) for comp in comps]
+
+    branches = [
+        [CompInfo.from_raw(loop, category="airloop")]
+        for loop in raw.airLoops()
+    ]
+
+    return LoopModel(
+        title=raw.nameString().strip() or "DOAS",
+        supply=supply,
+        demand_branches=branches,
+        managers=managers,
+        supply_inlet=inlet_label,
+        supply_outlet=outlet_label,
+        demand_label="Air Loops Served",
+        demand_inlet="To Air Loops",
+        demand_outlet="Relief Return",
+    )
 
 
 def _to_hvac(model_obj):
@@ -523,6 +591,19 @@ def _icon(category: str) -> str:
             s + '<path d="M-9,-4 H5 M-9,-4 l3,-2.5 M-9,-4 l3,2.5"/>'
             '<path d="M9,5 H-5 M9,5 l-3,-2.5 M9,5 l-3,2.5"/>' + e
         )
+    if category == "doas":
+        # A dedicated OA unit: air passes straight through a treatment box.
+        return (
+            s + '<rect x="-6" y="-6.5" width="12" height="13" rx="2"/>'
+            '<path d="M-10.5,0 H8.5 M8.5,0 l-3,-2.5 M8.5,0 l-3,2.5"/>'
+            '<path d="M-3,-3.5 V3.5 M0,-3.5 V3.5 M3,-3.5 V3.5" stroke-width="1.1"/>' + e
+        )
+    if category == "airloop":
+        # An air loop: a small racetrack ring with a flow arrowhead.
+        return (
+            s + '<rect x="-8.5" y="-6" width="17" height="12" rx="6"/>'
+            '<path d="M2.5,-6 l-3,-2.6 M2.5,-6 l-3,2.6"/>' + e
+        )
     if category == "erv":
         return (
             s + '<rect x="-8" y="-8" width="16" height="16" rx="2"/>'
@@ -572,8 +653,10 @@ def _icon(category: str) -> str:
 # --------------------------------------------------------------------------- #
 
 # Geometry constants (px).
-COMP_W = 116
+COMP_W = 124
 COMP_H = 66
+CHILD_W = 104     # width of boxes nested inside a unitary-system group
+OA_BOX_W = 108    # width of boxes on the outdoor-air branch
 NODE_D = 30
 H_GAP = 26
 BAND = 118        # thickness of supply/demand bands of the racetrack
@@ -583,13 +666,43 @@ PAD = 18          # outer padding around the whole figure
 CORNER_R = 16     # radius of the rounded pipe corners
 BRANCH_ROW_H = COMP_H + 22  # vertical pitch of stacked parallel branches
 
+# Approximate character widths (px) for the SVG fonts. SVG text cannot
+# auto-ellipsize, so text budgets are derived from these estimates.
+_TYPE_CHAR_W = 6.0   # 10.5px semi-bold
+_NAME_CHAR_W = 5.2   # 9.5px regular
+
+
+def _chip_w(label: str) -> float:
+    """Width of a boundary chip sized to fit its label."""
+    return max(96.0, 40.0 + len(label) * 6.2)
+
 
 def _esc(text: str) -> str:
     return html.escape(text, quote=True)
 
 
+def _ellipsize(text: str, width: int) -> str:
+    """Trim *text* to *width* characters, ending with an ellipsis if cut."""
+    text = text.strip()
+    if len(text) <= width:
+        return text
+    return text[: max(1, width - 1)].rstrip() + "…"
+
+
 def _wrap_label(text: str, width: int = 16, max_lines: int = 3) -> list[str]:
-    words = text.split()
+    """Greedy word-wrap that also splits words longer than *width*.
+
+    Guarantees no returned line exceeds *width* characters; a trailing
+    ellipsis marks any dropped text.
+    """
+    width = max(1, width)
+    words: list[str] = []
+    for word in text.split():
+        while len(word) > width:
+            words.append(word[:width])
+            word = word[width:]
+        words.append(word)
+
     lines: list[str] = []
     current = ""
     for word in words:
@@ -601,9 +714,11 @@ def _wrap_label(text: str, width: int = 16, max_lines: int = 3) -> list[str]:
             current = candidate
     if current:
         lines.append(current)
+    if not lines:
+        return [""]
     if len(lines) > max_lines:
-        lines = lines[: max_lines]
-        lines[-1] = lines[-1][: width - 1].rstrip() + "…"
+        lines = lines[:max_lines]
+        lines[-1] = _ellipsize(lines[-1] + "…", width)
     return lines
 
 
@@ -651,11 +766,13 @@ class _Svg:
             f'stroke-width="1.3" fill="none"/></g>'
         )
 
-    def boundary_chip(self, cx: float, cy: float, comp: CompInfo, *, h=40) -> None:
+    def boundary_chip(
+        self, cx: float, cy: float, comp: CompInfo, *, h: float = 40,
+    ) -> None:
         """A small rounded pill with a node dot and centered label."""
         self._register(comp)
         label = comp.type_label
-        w = max(96, 13 + len(label) * 6.4 + 14)
+        w = _chip_w(label)
         x = cx - w / 2
         y = cy - h / 2
         self.add(f'<g class="comp" data-cid="{comp.cid}">')
@@ -674,7 +791,10 @@ class _Svg:
         )
         self.add("</g>")
 
-    def box(self, cx: float, cy: float, comp: CompInfo, *, w=COMP_W, h=COMP_H) -> None:
+    def box(
+        self, cx: float, cy: float, comp: CompInfo, *,
+        w: float = COMP_W, h: float = COMP_H,
+    ) -> None:
         if comp.category == "boundary":
             self.boundary_chip(cx, cy, comp, h=min(h, 44))
             return
@@ -682,28 +802,36 @@ class _Svg:
         accent = _ACCENT.get(comp.category, "#475569")
         x = cx - w / 2
         y = cy - h / 2
-        fill = "#ffffff"
+        compact = h < 58   # short boxes get one type line and a centered badge
         self.add(f'<g class="comp" data-cid="{comp.cid}">')
         self.add(
-            f'<rect x="{x:.1f}" y="{y:.1f}" width="{w}" height="{h}" rx="7" '
-            f'class="box" fill="{fill}"/>'
+            f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h}" rx="7" '
+            f'class="box" fill="#ffffff"/>'
         )
         self.add(
-            f'<rect x="{x:.1f}" y="{y:.1f}" width="{w}" height="6" rx="3" '
+            f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="6" rx="3" '
             f'fill="{accent}" class="stripe"/>'
         )
         # icon badge
-        bx = x + 19
-        by = y + 26
+        br = 11 if compact else 13
+        bx = x + 6 + br
+        by = y + (h / 2 + 2 if compact else 26)
+        scale = 0.72 if compact else 0.82
         self.add(
-            f'<circle cx="{bx:.1f}" cy="{by:.1f}" r="13" fill="{accent}"/>'
-            f'<g transform="translate({bx:.1f},{by:.1f}) scale(0.82)">'
+            f'<circle cx="{bx:.1f}" cy="{by:.1f}" r="{br}" fill="{accent}"/>'
+            f'<g transform="translate({bx:.1f},{by:.1f}) scale({scale})">'
             f"{_icon(comp.category)}</g>"
         )
-        # text
-        tx = x + 38
-        type_lines = _wrap_label(comp.type_label, width=13, max_lines=2)
-        ty = y + 22
+        # text: budgets derived from the pixels actually available in the box
+        tx = bx + br + 7
+        type_budget = max(4, int((w - (tx - x) - 7) / _TYPE_CHAR_W))
+        show_name = bool(comp.name) and comp.name != comp.type_label
+        if compact:
+            type_lines = _wrap_label(comp.type_label, width=type_budget, max_lines=1)
+            ty = cy - 1.5 if show_name else cy + 4
+        else:
+            type_lines = _wrap_label(comp.type_label, width=type_budget, max_lines=2)
+            ty = y + 22
         self.add(
             f'<text x="{tx:.1f}" y="{ty:.1f}" class="t-type">'
             + "".join(
@@ -712,12 +840,15 @@ class _Svg:
             )
             + "</text>"
         )
-        if comp.name and comp.name != comp.type_label:
-            name_lines = _wrap_label(comp.name, width=16, max_lines=1)
-            ny = y + h - 12
+        if show_name:
+            if compact:
+                nx, ny = tx, cy + 10.5
+            else:
+                nx, ny = x + 11, y + h - 12
+            name_budget = max(6, int((w - (nx - x) - 7) / _NAME_CHAR_W))
             self.add(
-                f'<text x="{x + 11:.1f}" y="{ny:.1f}" class="t-name">'
-                f"{_esc(name_lines[0])}</text>"
+                f'<text x="{nx:.1f}" y="{ny:.1f}" class="t-name">'
+                f"{_esc(_ellipsize(comp.name, name_budget))}</text>"
             )
         self.add("</g>")
 
@@ -736,6 +867,8 @@ class _Svg:
         accent = _ACCENT.get("unitary")
         x = cx - total_w / 2
         y = cy - total_h / 2
+        title = comp.type_label + (f" — {comp.name}" if comp.name else "")
+        title_budget = max(8, int((total_w - 22) / _TYPE_CHAR_W))
         self.add(f'<g class="comp group" data-cid="{comp.cid}">')
         self.add(
             f'<rect x="{x:.1f}" y="{y:.1f}" width="{total_w:.1f}" height="{total_h}" '
@@ -743,9 +876,7 @@ class _Svg:
         )
         self.add(
             f'<text x="{x + 11:.1f}" y="{y + 16:.1f}" class="group-title">'
-            f"{_esc(comp.type_label)}"
-            + (f" — {_esc(comp.name)}" if comp.name else "")
-            + "</text>"
+            f"{_esc(_ellipsize(title, title_budget))}</text>"
         )
         start_x = x + pad_x + child_w / 2
         child_cy = y + 16 + (total_h - 16) / 2
@@ -776,10 +907,21 @@ class _Svg:
 def _item_width(comp: CompInfo, child_w: float) -> float:
     if comp.category == "node":
         return NODE_D
+    if comp.category == "boundary":
+        return _chip_w(comp.type_label)
     if comp.children:
         n = len(comp.children)
         return n * child_w + (n - 1) * 14 + 28
     return COMP_W
+
+
+def _oa_item_width(comp: CompInfo) -> float:
+    """Width of an item on the outdoor-air branch."""
+    if comp.category == "boundary":
+        return _chip_w(comp.type_label)
+    if comp.category == "node":
+        return NODE_D
+    return OA_BOX_W
 
 
 CHIP_W = 92        # width of inlet/outlet boundary chips
@@ -804,7 +946,7 @@ def _branched_span(pre, branches, post) -> float:
     )
 
 
-def _place_item(svg: "_Svg", comp: CompInfo, cx: float, cy: float, child_w=92) -> None:
+def _place_item(svg: "_Svg", comp: CompInfo, cx: float, cy: float, child_w=CHILD_W) -> None:
     """Draw a single component as a node, unitary group, or box."""
     if comp.category == "node":
         svg.node(cx, cy, comp)
@@ -816,7 +958,7 @@ def _place_item(svg: "_Svg", comp: CompInfo, cx: float, cy: float, child_w=92) -
 
 def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
     svg = _Svg()
-    child_w = 92
+    child_w = CHILD_W
 
     supply_branched = bool(model.supply_branches)
 
@@ -837,14 +979,38 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
     branch_lengths = [len(b) for b in model.demand_branches] or [0]
     max_branch_len = max(branch_lengths) if branch_lengths else 0
     demand_inner = (
-        NODE_D  # mixer
-        + H_GAP
+        _chip_w(model.demand_inlet)
+        + _chip_w(model.demand_outlet)
+        + 2 * (NODE_D + 2 * BRANCH_CLEAR)  # splitter/mixer + clearances
         + max_branch_len * (COMP_W + H_GAP)
-        + NODE_D  # splitter
-        + H_GAP
     )
 
     inner_w = max(supply_req, demand_inner, 360)
+
+    # The outdoor-air branch is drawn to the left of the OA mixer; widen the
+    # canvas when the chain would otherwise run off the left edge.
+    if model.has_oa and not supply_branched:
+        oa_chain = [model.oa_node or CompInfo.boundary("Outdoor Air")]
+        oa_chain += model.oa_components
+        oa_need = (
+            sum(_oa_item_width(c) for c in oa_chain)
+            + H_GAP * (len(oa_chain) - 1)
+            + 46  # gap between the chain and the drop into the mixer
+        )
+        offset = None
+        x_cursor = 0.0
+        for comp, item_w in zip(supply_row, widths):
+            if comp.category == "oa":
+                offset = x_cursor + item_w / 2
+                break
+            x_cursor += item_w + H_GAP
+        if offset is not None:
+            span_start = PAD + SIDE + (inner_w - supply_span) / 2
+            deficit = oa_need - (span_start + offset - PAD - 6)
+            if deficit > 0:
+                # Growing inner_w by 2*deficit shifts the centered supply row
+                # right by exactly the deficit.
+                inner_w += 2 * deficit
 
     oa_block = OA_H + 20 if model.has_oa else 0
     mgr_block = 78 if model.managers else 0
@@ -984,32 +1150,37 @@ def _render_oa(svg: _Svg, model: LoopModel, oa_cx, band_top, top_y):
     Layout (left to right): Outdoor Air source -> OA equipment -> | drop into
     the mixer | -> Relief Air.
     """
-    items = model.oa_components
     oa_y = band_top - OA_H / 2 - 4
     drop_x = oa_cx
     src = model.oa_node or CompInfo.boundary("Outdoor Air")
     relief = model.relief_node or CompInfo.boundary("Relief Air")
 
-    # Equipment chain sits to the left of the drop point.
-    cw = 100
-    chain = [src] + items
-    n = len(chain)
-    total = n * cw + (n - 1) * H_GAP
-    right_edge = drop_x - 46
-    centers = [right_edge - total + cw / 2 + i * (cw + H_GAP) for i in range(n)]
-    for a, b in zip(centers, centers[1:]):
-        svg.pipe(a + cw / 2, oa_y, b - cw / 2, oa_y)
-    svg.pipe(centers[-1] + cw / 2, oa_y, drop_x, oa_y)
-    for comp, cx in zip(chain, centers):
-        svg.box(cx, oa_y, comp, w=cw, h=48)
+    # Equipment chain sits to the left of the drop point, sized per item so a
+    # DOAS box or a long node label never collides with its neighbours.
+    chain = [src] + model.oa_components
+    widths = [_oa_item_width(c) for c in chain]
+    total = sum(widths) + H_GAP * (len(chain) - 1)
+    x_cursor = drop_x - 46 - total
+    centers: list[float] = []
+    for item_w in widths:
+        centers.append(x_cursor + item_w / 2)
+        x_cursor += item_w + H_GAP
+    for (a, wa), (b, wb) in zip(
+        zip(centers, widths), zip(centers[1:], widths[1:])
+    ):
+        svg.pipe(a + wa / 2, oa_y, b - wb / 2, oa_y)
+    svg.pipe(centers[-1] + widths[-1] / 2, oa_y, drop_x, oa_y)
+    for comp, cx, item_w in zip(chain, centers, widths):
+        svg.box(cx, oa_y, comp, w=item_w, h=48)
 
     # Drop from the branch down into the OA mixer box on the supply row.
     svg.pipe(drop_x, oa_y, drop_x, top_y - COMP_H / 2)
 
     # Relief air branches off to the right of the drop point.
-    relief_x = drop_x + 66
-    svg.pipe(drop_x, oa_y, relief_x - cw / 2, oa_y)
-    svg.box(relief_x, oa_y, relief, w=cw, h=48)
+    relief_w = _oa_item_width(relief)
+    relief_x = drop_x + 36 + relief_w / 2
+    svg.pipe(drop_x, oa_y, relief_x - relief_w / 2, oa_y)
+    svg.box(relief_x, oa_y, relief, w=relief_w, h=48)
 
 
 def _render_supply_branched(
@@ -1038,9 +1209,11 @@ def _render_supply_branched(
 
     y = top_y
     chain_w = _branch_chain_w(branches)
+    si_w = _chip_w(si.type_label)
+    so_w = _chip_w(so.type_label)
     # Actual width the spine will consume, used to center it in the inner area.
     content = (
-        2 * CHIP_W
+        si_w + so_w
         + (len(pre) + len(post)) * (COMP_W + H_GAP)
         + NODE_D + 3 * BRANCH_CLEAR
         + chain_w
@@ -1050,10 +1223,10 @@ def _render_supply_branched(
     start = inner_left + max(0.0, (avail - content) / 2)
 
     # Supply inlet chip, fed from the left rounded corner.
-    si_x = start + CHIP_W / 2
-    svg.pipe(left_x + CORNER_R, y, si_x - CHIP_W / 2, y)
-    svg.box(si_x, y, si, w=CHIP_W, h=46)
-    prev_right = si_x + CHIP_W / 2
+    si_x = start + si_w / 2
+    svg.pipe(left_x + CORNER_R, y, si_x - si_w / 2, y)
+    svg.box(si_x, y, si, h=46)
+    prev_right = si_x + si_w / 2
 
     # Common pre-splitter equipment (e.g. the loop pump).
     for comp in pre:
@@ -1103,10 +1276,10 @@ def _render_supply_branched(
         _place_item(svg, comp, cx, y)
         prev_right = cx + COMP_W / 2
 
-    so_x = prev_right + H_GAP + CHIP_W / 2
-    svg.pipe(prev_right, y, so_x - CHIP_W / 2, y)
-    svg.box(so_x, y, so, w=CHIP_W, h=46)
-    svg.pipe(so_x + CHIP_W / 2, y, right_x - CORNER_R, y)
+    so_x = prev_right + H_GAP + so_w / 2
+    svg.pipe(prev_right, y, so_x - so_w / 2, y)
+    svg.box(so_x, y, so, h=46)
+    svg.pipe(so_x + so_w / 2, y, right_x - CORNER_R, y)
     return so_x
 
 
@@ -1124,25 +1297,27 @@ def _render_demand(
         cid="m" + uuid.uuid4().hex[:10], name="", type_label="Mixer",
         idd="", category="junction", fields=[],
     )
-    di = CompInfo.boundary("Demand Inlet")
-    do = CompInfo.boundary("Demand Outlet")
+    di = CompInfo.boundary(model.demand_inlet)
+    do = CompInfo.boundary(model.demand_outlet)
 
-    # x anchors (right -> left flow)
-    di_x = inner_right - 46
-    split_x = di_x - 70
-    mix_x = inner_left + 116
-    do_x = inner_left + 46
+    # x anchors (right -> left flow), sized to the actual chip labels
+    di_w = _chip_w(di.type_label)
+    do_w = _chip_w(do.type_label)
+    di_x = inner_right - di_w / 2 - 2
+    split_x = di_x - di_w / 2 - 26 - NODE_D / 2
+    do_x = inner_left + do_w / 2 + 2
+    mix_x = do_x + do_w / 2 + 26 + NODE_D / 2
 
-    svg.box(di_x, bottom_y, di, w=88, h=46)
+    svg.box(di_x, bottom_y, di, h=46)
     svg.node(split_x, bottom_y, splitter)
     svg.node(mix_x, bottom_y, mixer)
-    svg.box(do_x, bottom_y, do, w=88, h=46)
+    svg.box(do_x, bottom_y, do, h=46)
 
-    svg.pipe(di_x - 44, bottom_y, split_x + NODE_D / 2, bottom_y)
-    svg.pipe(mix_x - NODE_D / 2, bottom_y, do_x + 44, bottom_y)
+    svg.pipe(di_x - di_w / 2, bottom_y, split_x + NODE_D / 2, bottom_y)
+    svg.pipe(mix_x - NODE_D / 2, bottom_y, do_x + do_w / 2, bottom_y)
     # connect the demand inlet/outlet out to the rounded side corners
-    svg.pipe(right_x - CORNER_R, bottom_y, di_x + 44, bottom_y)
-    svg.pipe(do_x - 44, bottom_y, left_x + CORNER_R, bottom_y)
+    svg.pipe(right_x - CORNER_R, bottom_y, di_x + di_w / 2, bottom_y)
+    svg.pipe(do_x - do_w / 2, bottom_y, left_x + CORNER_R, bottom_y)
 
     branch_left = mix_x + 40
     branch_right = split_x - 40
@@ -1390,3 +1565,7 @@ def render_air_loop(raw, *, minimize_demand: bool = False, width="100%") -> Loop
 
 def render_plant_loop(raw, *, width="100%") -> LoopDiagram:
     return LoopDiagram(extract_plant_loop(raw), width=width)
+
+
+def render_doas(raw, *, width="100%") -> LoopDiagram:
+    return LoopDiagram(extract_doas(raw), width=width)

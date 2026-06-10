@@ -56,6 +56,15 @@ def register_custom_wrapper(sdk_type_name: str):
     return decorator
 
 
+def register_snake_alias(alias: str, sdk_type_name: str) -> None:
+    """Register an extra snake_case alias for an SDK type.
+
+    Lets a long type name be reached through a short model attribute, e.g.
+    ``model.doas`` for AirLoopHVACDedicatedOutdoorAirSystem.
+    """
+    _snake_registry[alias] = sdk_type_name
+
+
 def get_wrapper_class(sdk_type_name: str) -> type:
     """Return the wrapper class for an SDK type name.
 
