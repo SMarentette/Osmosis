@@ -7,6 +7,7 @@ from osmosis.loop_diagram import (
     _wrap_label,
     extract_air_loop,
     extract_doas,
+    render_air_loop,
     render_doas,
 )
 
@@ -169,12 +170,81 @@ def test_extract_doas_builds_supply_chain_and_air_loop_branches():
 
     assert loop_model.title == "DOAS-1"
     categories = [comp.category for comp in loop_model.supply]
-    assert "erv" in categories
+    # The supply row leads with the OA mixing box and keeps the fan, but the
+    # ERV is lifted onto the relief loop above (not inline on the supply).
+    assert categories[0] == "oa"
     assert "fan" in categories
+    assert "erv" not in categories
     branch_cats = [branch[0].category for branch in loop_model.demand_branches]
     assert branch_cats == ["airloop", "airloop"]
     branch_names = [branch[0].name for branch in loop_model.demand_branches]
     assert branch_names == ["RTU-1", "RTU-2"]
+
+
+def test_extract_doas_builds_relief_lane_with_shared_erv():
+    model = osmo.Model.new()
+    doas = model.doas.create(name="DOAS-1")
+    doas.add_erv(0.75, 0.60)
+    doas.add_to_supply(model.fan_system_model.create(name="DOAS Fan"))
+    doas.add_air_loop(_add_loop_with_oa(model, "RTU-1"))
+
+    loop_model = extract_doas(doas.raw)
+
+    assert loop_model.relief_lane is True
+    # The air-to-air ERV is drawn only on the relief loop (recovering heat from
+    # the served loops' return air), not inline on the supply row.
+    assert "erv" in [c.category for c in loop_model.relief_components]
+    assert "erv" not in [c.category for c in loop_model.supply]
+    # The supply row leads with an OA mixing box that the ERV connects down to.
+    assert loop_model.supply[0].category == "oa"
+    # Relief is exhausted, not recirculated to the intake.
+    assert loop_model.supply_inlet == "Outdoor Air"
+    assert loop_model.relief_air_label == "Relief Air"
+
+
+def test_doas_intake_coil_renders_outside_loop_ahead_of_erv():
+    model = osmo.Model.new()
+    doas = model.doas.create(name="DOAS-1")
+    doas.add_erv(0.75, 0.60)
+    doas.add_to_supply(model.fan_system_model.create(name="DOAS Fan"))
+    doas.add_air_loop(_add_loop_with_oa(model, "RTU-1"))
+
+    # A pre-cooling coil added to the intake lands at the front of the OA
+    # stream, upstream of the heat-recovery ERV.
+    doas.add_to_outdoor_air_intake(
+        model.coil_cooling_dx_single_speed.create(name="DOAS Cooling Coil")
+    )
+    stream = [
+        c.nameString()
+        for c in doas.oa_system.raw.oaComponents()
+        if type(c).__name__ != "Node"
+    ]
+    assert stream.index("DOAS Cooling Coil") < stream.index("DOAS-1 ERV")
+
+    loop_model = extract_doas(doas.raw)
+    # The intake coil renders on the outdoor-air intake (coming in from outside
+    # the loop), not inline on the supply treatment row.
+    assert "DOAS Cooling Coil" in [c.name for c in loop_model.oa_components]
+    assert "DOAS Cooling Coil" not in [c.name for c in loop_model.supply]
+    assert loop_model.show_supply_inlet is False
+
+    html = render_doas(doas.raw)._repr_html_()
+    assert "Outdoor Air" in html
+    assert "DOAS Cooling Coil" in html
+
+
+def test_render_doas_draws_relief_lane_and_shared_erv_connector():
+    model = osmo.Model.new()
+    doas = model.doas.create(name="DOAS-1")
+    doas.add_erv(0.75, 0.60)
+    doas.add_air_loop(_add_loop_with_oa(model, "RTU-1"))
+
+    html = render_doas(doas.raw)._repr_html_()
+
+    assert "Relief Air" in html
+    assert "From Air Loops" in html
+    # Dashed connector tying the relief-lane ERV to the supply-row ERV.
+    assert "ctrl-link" in html
 
 
 def test_render_doas_produces_interactive_svg():
@@ -213,6 +283,80 @@ def test_air_loop_diagram_keeps_plain_node_without_doas():
 
     assert loop_model.oa_node is not None
     assert loop_model.oa_node.category == "boundary"
+
+
+def test_add_to_outdoor_air_intake_creates_oa_system_and_orders_components():
+    model = osmo.Model.new()
+    loop = model.air_loop.create(name="RTU-1")
+    clg = model.coil_cooling_dx_single_speed.create(name="OA Clg")
+    htg = model.coil_heating_electric.create(name="OA Htg")
+
+    result = loop.add_to_outdoor_air_intake(clg, htg)
+
+    assert result is loop
+    assert loop.outdoor_air_system is not None
+    assert loop.outdoor_air_system.name == "RTU-1 OA System"
+    assert [str(c.name) for c in loop.outdoor_air_components] == ["OA Clg", "OA Htg"]
+
+
+def test_add_to_outdoor_air_intake_reuses_existing_oa_system():
+    model = osmo.Model.new()
+    loop = _add_loop_with_oa(model, "RTU-1")
+    existing = loop.outdoor_air_system.raw.handle()
+
+    loop.add_to_outdoor_air_intake(model.coil_heating_electric.create(name="OA Htg"))
+
+    assert loop.outdoor_air_system.raw.handle() == existing
+
+
+def test_add_to_relief_places_component_on_relief_stream():
+    model = osmo.Model.new()
+    loop = model.air_loop.create(name="RTU-1")
+    relief_fan = model.fan_system_model.create(name="Relief Fan")
+
+    loop.add_to_relief(relief_fan)
+
+    assert [str(c.name) for c in loop.relief_components] == ["Relief Fan"]
+    assert loop.relief_node is not None
+    assert loop.outdoor_air_node is not None
+
+
+def test_doas_add_to_outdoor_air_intake_and_relief():
+    model = osmo.Model.new()
+    doas = model.doas.create(name="DOAS-1")
+    fan = model.fan_system_model.create(name="DOAS Fan")
+    relief_fan = model.fan_system_model.create(name="DOAS Relief Fan")
+
+    doas.add_to_outdoor_air_intake(fan)
+    doas.add_to_relief(relief_fan)
+
+    assert [str(f.name) for f in doas.fans] == ["DOAS Fan"]
+    assert [str(c.name) for c in doas.relief_components] == ["DOAS Relief Fan"]
+
+
+def test_extract_air_loop_collects_relief_without_duplicating_erv():
+    model = osmo.Model.new()
+    loop = model.air_loop.create(name="RTU-1")
+    loop.add_erv(0.7, 0.6)
+    loop.add_to_relief(model.fan_system_model.create(name="Relief Fan"))
+
+    loop_model = extract_air_loop(loop.raw)
+
+    # The air-to-air ERV spans both streams but must render only on the intake.
+    assert [c.category for c in loop_model.oa_components] == ["erv"]
+    assert [c.type_label for c in loop_model.relief_components] == ["Fan System Model"]
+
+
+def test_render_air_loop_draws_relief_equipment_and_flow_arrows():
+    model = osmo.Model.new()
+    loop = model.air_loop.create(name="RTU-1")
+    loop.add_erv(0.7, 0.6)
+    loop.add_to_relief(model.fan_system_model.create(name="Relief Fan"))
+
+    html = render_air_loop(loop.raw)._repr_html_()
+
+    assert "Relief Fan" in html
+    assert "flow-arrow" in html
 
 
 def test_wrap_label_splits_long_words_and_ellipsizes():

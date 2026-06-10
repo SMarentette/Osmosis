@@ -6,7 +6,14 @@ import openstudio
 
 from .base import OsmObject
 from .registry import register_custom_wrapper, wrap, wrap_collection
-from .mermaid import MermaidDiagram, build_mermaid_diagram, _idd_type, _is_oa_system, _cast
+from .mermaid import (
+    MermaidDiagram,
+    build_mermaid_diagram,
+    _idd_type,
+    _is_node,
+    _is_oa_system,
+    _cast,
+)
 
 
 def _attach_erv_to_oa_system(
@@ -66,6 +73,27 @@ def _attach_erv_to_oa_system(
             )
 
     return erv
+
+
+def _is_unitary_system(comp) -> bool:
+    """Return True when *comp* (wrapped or raw) is an AirLoopHVACUnitarySystem."""
+    return type(comp).__name__ == "AirLoopHVACUnitarySystem"
+
+
+def _coils_from_unitary(wrapped_unitary) -> list:
+    """Return wrapped coils contained inside a wrapped AirLoopHVACUnitarySystem."""
+    coils = []
+    for attr in ("heating_coil", "supplemental_heating_coil", "cooling_coil"):
+        coil = getattr(wrapped_unitary, attr, None)
+        if coil is not None:
+            coils.append(coil)
+    return coils
+
+
+def _fans_from_unitary(wrapped_unitary) -> list:
+    """Return wrapped fans contained inside a wrapped AirLoopHVACUnitarySystem."""
+    fan = getattr(wrapped_unitary, "supply_fan", None)
+    return [fan] if fan is not None else []
 
 
 @register_custom_wrapper("AirLoopHVAC")
@@ -198,25 +226,11 @@ class AirLoopHVAC(OsmObject):
         name: str | None = None,
     ):
         """Create and attach an ERV to this loop's outdoor air system."""
-        raw_model = self._os_obj.model()
         raw_oa_system = (
             OsmObject.unwrap(oa_system)
             if oa_system is not None
-            else self._outdoor_air_system_raw()
+            else self._ensure_oa_system(name)
         )
-        if raw_oa_system is None:
-            raw_model = self._os_obj.model()
-            loop_name = name or self.name or "Air Loop"
-            raw_controller_oa = openstudio.model.ControllerOutdoorAir(raw_model)
-            raw_controller_oa.setName(f"{loop_name} OA Controller")
-            raw_controller_mech_vent = openstudio.model.ControllerMechanicalVentilation(raw_model)
-            raw_controller_mech_vent.setName(f"{loop_name} MV Controller")
-            raw_controller_oa.setControllerMechanicalVentilation(raw_controller_mech_vent)
-            raw_new_oa = openstudio.model.AirLoopHVACOutdoorAirSystem(raw_model)
-            raw_new_oa.setName(f"{loop_name} OA System")
-            raw_new_oa.setControllerOutdoorAir(raw_controller_oa)
-            raw_new_oa.addToNode(self._os_obj.supplyInletNode())
-            raw_oa_system = raw_new_oa
 
         loop_name = name or self.name or "Air Loop"
         erv = _attach_erv_to_oa_system(
@@ -227,6 +241,133 @@ class AirLoopHVAC(OsmObject):
             loop_name,
         )
         return wrap(erv)
+
+    def add_to_outdoor_air_intake(self, *components) -> "AirLoopHVAC":
+        """Add components along the outdoor-air intake path in argument order.
+
+        An outdoor-air system is created on this loop when one does not yet
+        exist. Each component is inserted upstream of the OA mixer, so air
+        flows ``outdoor air → c1 → c2 → ... → mixer``::
+
+            loop.add_to_outdoor_air_intake(erv, clg, htg, fan)
+
+        Coils, heat exchangers (ERVs), fans, and setpoint managers can all be
+        placed on the intake. Setpoint managers attach to the OA outlet node,
+        which only exists once the intake holds at least one component.
+        """
+        raw_oa = self._ensure_oa_system()
+        for comp in components:
+            raw = OsmObject.unwrap(comp)
+            node = self._oa_outlet_node_raw(raw_oa)
+            if not raw.addToNode(node):
+                raise ValueError(
+                    f"OpenStudio rejected adding {self._label(raw)} to the "
+                    "outdoor-air intake."
+                )
+        return self
+
+    def add_to_relief(self, *components) -> "AirLoopHVAC":
+        """Add components along the relief (exhaust) path in argument order.
+
+        Air returning from the loop flows ``return → c1 → c2 → ... →
+        outdoors``, so a relief fan or the secondary side of a heat exchanger
+        can be placed here::
+
+            loop.add_to_relief(relief_fan)
+        """
+        raw_oa = self._ensure_oa_system()
+        for comp in components:
+            raw = OsmObject.unwrap(comp)
+            node = self._relief_node_raw(raw_oa)
+            if not raw.addToNode(node):
+                raise ValueError(
+                    f"OpenStudio rejected adding {self._label(raw)} to the "
+                    "relief-air path."
+                )
+        return self
+
+    @property
+    def outdoor_air_system(self):
+        """The AirLoopHVACOutdoorAirSystem on this loop, or None."""
+        raw = self._outdoor_air_system_raw()
+        return wrap(raw) if raw is not None else None
+
+    @property
+    def outdoor_air_components(self) -> list[OsmObject]:
+        """Equipment on the outdoor-air intake stream, inlet first (no nodes)."""
+        raw = self._outdoor_air_system_raw()
+        if raw is None:
+            return []
+        return wrap_collection([c for c in raw.oaComponents() if not _is_node(c)])
+
+    @property
+    def relief_components(self) -> list[OsmObject]:
+        """Equipment on the relief (exhaust) stream, return-air first (no nodes)."""
+        raw = self._outdoor_air_system_raw()
+        if raw is None:
+            return []
+        return wrap_collection([c for c in raw.reliefComponents() if not _is_node(c)])
+
+    @property
+    def outdoor_air_node(self):
+        """Wrapped outboard OA node where outdoor air enters, or None."""
+        raw = self._outdoor_air_system_raw()
+        if raw is None:
+            return None
+        opt = raw.outboardOANode()
+        return wrap(opt.get()) if opt.is_initialized() else None
+
+    @property
+    def relief_node(self):
+        """Wrapped outboard relief node where exhaust air leaves, or None."""
+        raw = self._outdoor_air_system_raw()
+        if raw is None:
+            return None
+        opt = raw.outboardReliefNode()
+        return wrap(opt.get()) if opt.is_initialized() else None
+
+    @staticmethod
+    def _label(raw) -> str:
+        name = raw.nameString().strip()
+        idd = _idd_type(raw)
+        return f"{idd} '{name}'" if name else idd
+
+    def _ensure_oa_system(self, name: str | None = None):
+        """Return this loop's raw OA system, creating one if needed."""
+        raw = self._outdoor_air_system_raw()
+        if raw is not None:
+            return raw
+        raw_model = self._os_obj.model()
+        loop_name = name or self.name or "Air Loop"
+        raw_controller_oa = openstudio.model.ControllerOutdoorAir(raw_model)
+        raw_controller_oa.setName(f"{loop_name} OA Controller")
+        raw_controller_mech_vent = openstudio.model.ControllerMechanicalVentilation(
+            raw_model
+        )
+        raw_controller_mech_vent.setName(f"{loop_name} MV Controller")
+        raw_controller_oa.setControllerMechanicalVentilation(raw_controller_mech_vent)
+        raw_oa = openstudio.model.AirLoopHVACOutdoorAirSystem(
+            raw_model, raw_controller_oa
+        )
+        raw_oa.setName(f"{loop_name} OA System")
+        raw_oa.addToNode(self._os_obj.supplyInletNode())
+        return raw_oa
+
+    def _oa_outlet_node_raw(self, raw_oa):
+        """The node at the downstream end of the OA path, feeding the mixer."""
+        obj = raw_oa.outdoorAirModelObject()
+        if obj.is_initialized():
+            node = obj.get().to_Node()
+            if node.is_initialized():
+                return node.get()
+        raise ValueError("The outdoor air system has no outlet node.")
+
+    def _relief_node_raw(self, raw_oa):
+        """The outboard relief node where exhaust air leaves the OA system."""
+        opt = raw_oa.outboardReliefNode()
+        if opt.is_initialized():
+            return opt.get()
+        raise ValueError("The outdoor air system has no relief node.")
 
     def _outdoor_air_system_raw(self):
         for comp in self._os_obj.supplyComponents():
@@ -277,7 +418,7 @@ class AirLoopHVAC(OsmObject):
 
     @property
     def coils(self) -> list[OsmObject]:
-        """Get all supply-side coils on this air loop."""
+        """All supply-side coils on this air loop (direct only; see heating_coils / cooling_coils for coils inside unitary systems)."""
         return [
             component
             for component in self.supply_components
@@ -286,12 +427,49 @@ class AirLoopHVAC(OsmObject):
 
     @property
     def fans(self) -> list[OsmObject]:
-        """Get all supply-side fans on this air loop."""
-        return [
-            component
-            for component in self.supply_components
-            if type(component).__name__.startswith("Fan")
-        ]
+        """All supply-side fans on this air loop, including those inside unitary systems."""
+        result = []
+        for comp in self.supply_components:
+            if type(comp).__name__.startswith("Fan"):
+                result.append(comp)
+            elif _is_unitary_system(comp):
+                result.extend(_fans_from_unitary(comp))
+        return result
+
+    @property
+    def unitary_systems(self) -> list[OsmObject]:
+        """All AirLoopHVACUnitarySystem components on the supply side."""
+        return [c for c in self.supply_components if _is_unitary_system(c)]
+
+    @property
+    def heating_coils(self) -> list[OsmObject]:
+        """All heating coils on the supply side, including those inside unitary systems."""
+        result = []
+        for comp in self.supply_components:
+            cname = type(comp).__name__
+            if cname.startswith("CoilHeating"):
+                result.append(comp)
+            elif _is_unitary_system(comp):
+                result.extend(
+                    c for c in _coils_from_unitary(comp)
+                    if type(c).__name__.startswith("CoilHeating")
+                )
+        return result
+
+    @property
+    def cooling_coils(self) -> list[OsmObject]:
+        """All cooling coils on the supply side, including those inside unitary systems."""
+        result = []
+        for comp in self.supply_components:
+            cname = type(comp).__name__
+            if cname.startswith("CoilCooling"):
+                result.append(comp)
+            elif _is_unitary_system(comp):
+                result.extend(
+                    c for c in _coils_from_unitary(comp)
+                    if type(c).__name__.startswith("CoilCooling")
+                )
+        return result
 
     def _build_mermaid(
         self,

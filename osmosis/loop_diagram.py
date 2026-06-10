@@ -216,6 +216,7 @@ class LoopModel:
     supply: list[CompInfo]
     demand_branches: list[list[CompInfo]]
     oa_components: list[CompInfo] = field(default_factory=list)
+    relief_components: list[CompInfo] = field(default_factory=list)
     has_oa: bool = False
     managers: list[CompInfo] = field(default_factory=list)
     supply_inlet: str = "Supply Inlet"
@@ -232,12 +233,29 @@ class LoopModel:
     supply_post: list[CompInfo] = field(default_factory=list)
     oa_node: CompInfo | None = None      # actual outdoor-air inlet node
     relief_node: CompInfo | None = None  # actual relief outlet node
+    # When ``relief_lane`` is set (DOAS), a separate relief/exhaust lane is
+    # drawn above the supply row: the served loops' return air passes through
+    # ``relief_components`` (e.g. the shared ERV secondary side) and out to the
+    # ``relief_air_label`` exhaust, rather than recirculating to the intake.
+    relief_lane: bool = False
+    relief_air_label: str = "Relief Air"
+    relief_return_label: str = "From Air Loops"
+    # When False, the supply row is drawn without a leading inlet chip; the
+    # outdoor-air intake (``oa_components``) feeds the first supply item from
+    # outside the loop instead (used by the DOAS).
+    show_supply_inlet: bool = True
 
 
-def _supply_items(raw, *, include_oa: bool) -> tuple[list[CompInfo], list[CompInfo], bool, CompInfo | None, CompInfo | None]:
-    """Return (supply_items, oa_components, has_oa, oa_node, relief_node) for an air loop."""
+def _supply_items(raw, *, include_oa: bool) -> tuple[list[CompInfo], list[CompInfo], list[CompInfo], bool, CompInfo | None, CompInfo | None]:
+    """Return (supply_items, oa_components, relief_components, has_oa, oa_node, relief_node).
+
+    ``oa_components`` are the equipment on the outdoor-air intake stream and
+    ``relief_components`` the equipment on the relief (exhaust) stream, both in
+    flow order with nodes and the OA system itself filtered out.
+    """
     supply: list[CompInfo] = []
     oa_components: list[CompInfo] = []
+    relief_components: list[CompInfo] = []
     has_oa = False
     oa_node: CompInfo | None = None
     relief_node: CompInfo | None = None
@@ -286,13 +304,28 @@ def _supply_items(raw, *, include_oa: bool) -> tuple[list[CompInfo], list[CompIn
                         )
                 except (AttributeError, Exception):
                     pass
+                oa_handles: set = set()
                 try:
                     for oc in oa_raw.oaComponents():
                         # Skip nodes and the mixer itself; the mixer is drawn
                         # once, on the supply chain (the OA branch drops into it).
                         if _is_node(oc) or _is_oa_system(oc):
                             continue
+                        oa_handles.add(str(oc.handle()))
                         oa_components.append(CompInfo.from_raw(oc))
+                except (AttributeError, Exception):
+                    pass
+                try:
+                    # Relief-stream equipment (e.g. a relief fan), in flow order
+                    # from the return air toward the outdoors. An air-to-air ERV
+                    # spans both streams, so skip anything already shown on the
+                    # intake to avoid drawing it twice.
+                    for rc in oa_raw.reliefComponents():
+                        if _is_node(rc) or _is_oa_system(rc):
+                            continue
+                        if str(rc.handle()) in oa_handles:
+                            continue
+                        relief_components.append(CompInfo.from_raw(rc))
                 except (AttributeError, Exception):
                     pass
             # The OA mixer occupies a slot on the supply chain; the branch above
@@ -306,11 +339,18 @@ def _supply_items(raw, *, include_oa: bool) -> tuple[list[CompInfo], list[CompIn
             continue
         supply.append(CompInfo.from_raw(comp))
 
-    return supply, oa_components, has_oa, oa_node, relief_node
+    return supply, oa_components, relief_components, has_oa, oa_node, relief_node
 
 
 def extract_air_loop(raw, *, minimize_demand: bool = False) -> LoopModel:
-    supply, oa_components, has_oa, oa_node, relief_node = _supply_items(raw, include_oa=True)
+    (
+        supply,
+        oa_components,
+        relief_components,
+        has_oa,
+        oa_node,
+        relief_node,
+    ) = _supply_items(raw, include_oa=True)
 
     managers: list[CompInfo] = []
     try:
@@ -346,6 +386,7 @@ def extract_air_loop(raw, *, minimize_demand: bool = False) -> LoopModel:
         supply=supply,
         demand_branches=branches,
         oa_components=oa_components,
+        relief_components=relief_components,
         has_oa=has_oa,
         managers=managers,
         demand_label="Thermal Zones",
@@ -372,20 +413,32 @@ def _zone_terminal(zone):
     return None
 
 
+def _collapse_nodes(items: list[CompInfo]) -> list[CompInfo]:
+    """Drop runs of consecutive node chips left behind by removed components."""
+    out: list[CompInfo] = []
+    for item in items:
+        if item.category == "node" and out and out[-1].category == "node":
+            continue
+        out.append(item)
+    return out
+
+
 def extract_doas(raw) -> LoopModel:
     """Extract a renderable model from an AirLoopHVACDedicatedOutdoorAirSystem.
 
     The outdoor-air treatment chain renders as the supply side; the air loops
     served render as stacked demand branches. Treated outdoor air leaves the
-    supply outlet to the loops and relief air returns along the left side.
+    supply outlet to the loops, while the loops' return air is exhausted along
+    a separate relief lane drawn above the supply row (passing through the
+    shared ERV's secondary side rather than recirculating to the intake).
     """
     oa_raw = raw.airLoopHVACOutdoorAirSystem()
 
     inlet_label = "Outdoor Air"
     outlet_label = "Supply Outlet"
     comps = list(oa_raw.oaComponents())
+    # Drop the leading outboard OA node; the intake is labelled "Outdoor Air".
     if comps and _is_node(comps[0]):
-        inlet_label = comps[0].nameString().strip() or inlet_label
         comps = comps[1:]
 
     managers: list[CompInfo] = []
@@ -403,7 +456,50 @@ def extract_doas(raw) -> LoopModel:
         outlet_label = comps[-1].nameString().strip() or outlet_label
         comps = comps[:-1]
 
-    supply = [CompInfo.from_raw(comp) for comp in comps]
+    # The air-to-air heat exchanger (ERV / heat or enthalpy wheel) is the
+    # boundary between the outdoor-air *intake* and the in-loop *treatment*: it
+    # is lifted off the supply row onto the relief loop above, where it recovers
+    # heat from the served loops' return air. Components upstream of it are the
+    # intake (drawn coming in from outside the loop); components downstream are
+    # the treatment on the supply row.
+    erv_idx = next(
+        (i for i, comp in enumerate(comps) if _category(comp) == "erv"), None
+    )
+    if erv_idx is not None:
+        intake_raw = comps[:erv_idx]
+        treatment_raw = comps[erv_idx + 1:]
+    else:
+        intake_raw, treatment_raw = [], comps
+
+    oa_components = [
+        CompInfo.from_raw(comp) for comp in intake_raw if not _is_node(comp)
+    ]
+    supply = _collapse_nodes([CompInfo.from_raw(comp) for comp in treatment_raw])
+
+    # An outdoor-air mixing point heads the supply row (like the air loop's OA
+    # System box): the intake drops into it from outside and the relief loop's
+    # ERV connects down to it.
+    mix = CompInfo(
+        cid="oa" + uuid.uuid4().hex[:10],
+        name="",
+        type_label="OA Mixing",
+        idd="",
+        category="oa",
+        fields=[],
+    )
+    supply = [mix] + supply
+
+    # Relief (exhaust) stream, in flow order from the loops' return air toward
+    # the outdoors. The shared air-to-air ERV is kept here so the diagram shows
+    # it recovering heat from the return before exhausting.
+    relief_components: list[CompInfo] = []
+    try:
+        for rc in oa_raw.reliefComponents():
+            if _is_node(rc) or _is_oa_system(rc):
+                continue
+            relief_components.append(CompInfo.from_raw(rc))
+    except (AttributeError, Exception):
+        pass
 
     branches = [
         [CompInfo.from_raw(loop, category="airloop")]
@@ -414,12 +510,16 @@ def extract_doas(raw) -> LoopModel:
         title=raw.nameString().strip() or "DOAS",
         supply=supply,
         demand_branches=branches,
+        oa_components=oa_components,
+        relief_components=relief_components,
+        relief_lane=True,
+        show_supply_inlet=False,
         managers=managers,
         supply_inlet=inlet_label,
         supply_outlet=outlet_label,
         demand_label="Air Loops Served",
         demand_inlet="To Air Loops",
-        demand_outlet="Relief Return",
+        demand_outlet="Return from Loops",
     )
 
 
@@ -962,10 +1062,12 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
 
     supply_branched = bool(model.supply_branches)
 
-    # Build the ordered supply row (with inlet/outlet boundary chips).
-    si = CompInfo.boundary(model.supply_inlet)
+    # Build the ordered supply row (with inlet/outlet boundary chips). The DOAS
+    # omits the inlet chip: its outdoor air enters from outside the loop via the
+    # intake branch instead.
     so = CompInfo.boundary(model.supply_outlet)
-    supply_row = [si] + model.supply + [so]
+    lead = [CompInfo.boundary(model.supply_inlet)] if model.show_supply_inlet else []
+    supply_row = lead + model.supply + [so]
 
     # Compute supply widths and total inner width.
     widths = [_item_width(c, child_w) for c in supply_row]
@@ -987,9 +1089,25 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
 
     inner_w = max(supply_req, demand_inner, 360)
 
-    # The outdoor-air branch is drawn to the left of the OA mixer; widen the
-    # canvas when the chain would otherwise run off the left edge.
-    if model.has_oa and not supply_branched:
+    # The DOAS relief lane (exhaust terminal + relief equipment + return
+    # terminal) sits above the supply row; widen the canvas to fit it.
+    if model.relief_lane:
+        relief_lane = (
+            [CompInfo.boundary(model.relief_air_label)]
+            + model.relief_components
+            + [CompInfo.boundary(model.relief_return_label)]
+        )
+        relief_lane_need = (
+            sum(_oa_item_width(c) for c in relief_lane)
+            + H_GAP * (len(relief_lane) - 1)
+            + 40
+        )
+        inner_w = max(inner_w, relief_lane_need)
+
+    # The outdoor-air intake chain is drawn to the left of the OA mixer (air
+    # loop) or OA mixing box (DOAS); widen the canvas when the chain would
+    # otherwise run off the left edge.
+    if (model.has_oa or model.relief_lane) and not supply_branched:
         oa_chain = [model.oa_node or CompInfo.boundary("Outdoor Air")]
         oa_chain += model.oa_components
         oa_need = (
@@ -1012,7 +1130,33 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
                 # right by exactly the deficit.
                 inner_w += 2 * deficit
 
-    oa_block = OA_H + 20 if model.has_oa else 0
+            # Air loop only: the relief chain runs to the right of the OA mixer;
+            # grow the canvas so relief equipment is not clipped on the right.
+            if model.has_oa:
+                relief_chain = model.relief_components + [
+                    model.relief_node or CompInfo.boundary("Relief Air")
+                ]
+                relief_need = (
+                    36
+                    + sum(_oa_item_width(c) for c in relief_chain)
+                    + H_GAP * (len(relief_chain) - 1)
+                )
+                span_start = PAD + SIDE + (inner_w - supply_span) / 2
+                oa_cx = span_start + offset
+                right_deficit = (oa_cx + relief_need) - (
+                    PAD * 2 + SIDE * 2 + inner_w - PAD - 6
+                )
+                if right_deficit > 0:
+                    inner_w += 2 * right_deficit
+
+    # The DOAS stacks two lanes above the loop (relief on top, OA intake just
+    # above the supply); a plain air-loop OA branch needs only one.
+    if model.relief_lane:
+        oa_block = 184
+    elif model.has_oa:
+        oa_block = OA_H + 20
+    else:
+        oa_block = 0
     mgr_block = 78 if model.managers else 0
 
     # Supply band grows to fit stacked parallel branches (plant loops).
@@ -1072,7 +1216,7 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
         )
 
     # --- supply piping + components ---
-    oa_cx = None
+    oa_cx = None  # x-center of the OA mixing box, shared with the relief loop
     so_cx = right_x - CORNER_R
     if supply_branched:
         so_cx = _render_supply_branched(
@@ -1105,6 +1249,15 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
     # --- outdoor air branch (rises above the OA mixer, feeds into it) ---
     if model.has_oa and oa_cx is not None:
         _render_oa(svg, model, oa_cx, band_top, top_y)
+
+    # --- DOAS: outdoor-air intake (lower lane) + relief loop (upper lane) ---
+    if model.relief_lane and oa_cx is not None:
+        rel_y = PAD + 34
+        oa_y = band_top - 60
+        _render_doas_intake(svg, model, oa_cx, oa_y, top_y)
+        _render_doas_relief(
+            svg, model, inner_left, inner_right, rel_y, top_y, oa_cx
+        )
 
     # --- managers (float in hollow middle, dashed link to supply outlet) ---
     if model.managers:
@@ -1144,19 +1297,119 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
     return svg_str, svg.info, int(total_w), int(total_h)
 
 
-def _render_oa(svg: _Svg, model: LoopModel, oa_cx, band_top, top_y):
-    """Draw the OA branch above the supply band, dropping into the OA mixer.
+def _oa_flow_arrow(svg: _Svg, cx: float, cy: float, kind: str) -> None:
+    """Draw a small filled triangle marking airflow direction on the OA branch."""
+    s = 4.6
+    if kind == "right":
+        d = f"M {cx - s:.1f} {cy - s:.1f} L {cx + s:.1f} {cy:.1f} L {cx - s:.1f} {cy + s:.1f} Z"
+    elif kind == "left":
+        d = f"M {cx + s:.1f} {cy - s:.1f} L {cx - s:.1f} {cy:.1f} L {cx + s:.1f} {cy + s:.1f} Z"
+    else:  # "down"
+        d = f"M {cx - s:.1f} {cy - s:.1f} L {cx + s:.1f} {cy - s:.1f} L {cx:.1f} {cy + s:.1f} Z"
+    svg.add(f'<path d="{d}" class="flow-arrow"/>')
 
-    Layout (left to right): Outdoor Air source -> OA equipment -> | drop into
-    the mixer | -> Relief Air.
+
+def _render_doas_intake(svg: _Svg, model: LoopModel, oa_cx, oa_y, top_y):
+    """Draw the outdoor-air intake coming in from outside the loop.
+
+    Outdoor Air enters at the left, passes through any intake equipment (e.g. a
+    pre-cooling coil added via ``add_to_outdoor_air_intake``), and drops down
+    into the OA mixing box on the supply row.
+    """
+    src = CompInfo.boundary("Outdoor Air")
+    chain = [src] + model.oa_components
+    widths = [_oa_item_width(c) for c in chain]
+    total = sum(widths) + H_GAP * (len(chain) - 1)
+    x_cursor = oa_cx - 46 - total
+    centers: list[float] = []
+    for w in widths:
+        centers.append(x_cursor + w / 2)
+        x_cursor += w + H_GAP
+    for (a, wa), (b, wb) in zip(zip(centers, widths), zip(centers[1:], widths[1:])):
+        svg.pipe(a + wa / 2, oa_y, b - wb / 2, oa_y)
+    last_right = centers[-1] + widths[-1] / 2
+    svg.pipe(last_right, oa_y, oa_cx, oa_y)
+    _oa_flow_arrow(svg, (last_right + oa_cx) / 2, oa_y, "right")
+    for comp, cx, w in zip(chain, centers, widths):
+        h = 44 if comp.category == "boundary" else 48
+        svg.box(cx, oa_y, comp, w=w, h=h)
+
+    # Drop from the intake down into the OA mixing box on the supply row.
+    mix_top = top_y - COMP_H / 2
+    svg.pipe(oa_cx, oa_y, oa_cx, mix_top)
+    _oa_flow_arrow(svg, oa_cx, (oa_y + mix_top) / 2, "down")
+
+
+def _render_doas_relief(
+    svg: _Svg, model: LoopModel, inner_left, inner_right, rel_y, top_y, anchor_cx
+):
+    """Draw the DOAS relief loop above the outdoor-air treatment chain.
+
+    The served loops' return air enters at the right (``relief_return_label``),
+    flows right -> left through the relief equipment, and leaves at the left
+    (``relief_air_label``) exhaust. The lane reads as the reverse of flow order
+    (exhaust on the left, return on the right). The shared air-to-air ERV sits
+    on this loop; a dashed heat-recovery connector ties it down to the OA mixing
+    box on the supply row, showing it preconditions the incoming outdoor air
+    with heat collected from the return.
+    """
+    exhaust = CompInfo.boundary(model.relief_air_label)
+    ret = CompInfo.boundary(model.relief_return_label)
+
+    # Lane order is left (exhaust) -> right (return): the reverse of the
+    # return -> exhaust flow order held in ``relief_components``.
+    lane = [exhaust] + list(reversed(model.relief_components)) + [ret]
+    widths = [_oa_item_width(c) for c in lane]
+    total = sum(widths) + H_GAP * (len(lane) - 1)
+    start = inner_left + max(0.0, ((inner_right - inner_left) - total) / 2)
+
+    centers: list[float] = []
+    x = start
+    for w in widths:
+        centers.append(x + w / 2)
+        x += w + H_GAP
+
+    # Connecting pipe across the lane, with left-pointing flow arrows.
+    for (a, wa), (b, wb) in zip(zip(centers, widths), zip(centers[1:], widths[1:])):
+        svg.pipe(a + wa / 2, rel_y, b - wb / 2, rel_y)
+        _oa_flow_arrow(svg, (a + wa / 2 + b - wb / 2) / 2, rel_y, "left")
+
+    erv_lane_cx = None
+    for comp, cx, w in zip(lane, centers, widths):
+        h = 44 if comp.category == "boundary" else 48
+        svg.box(cx, rel_y, comp, w=w, h=h)
+        if comp.category == "erv":
+            erv_lane_cx = cx
+
+    # Dashed heat-recovery connector from the relief-loop ERV down to the OA
+    # mixing box on the supply row (the ERV preconditions the incoming OA). The
+    # elbow drops just above the supply row so it clears the intake lane between.
+    link_cx = erv_lane_cx if erv_lane_cx is not None else (start + total / 2)
+    if anchor_cx is not None:
+        y_lane = rel_y + 24
+        y_supply = top_y - COMP_H / 2
+        y_mid = y_supply - 14
+        svg.add(
+            f'<path d="M {link_cx:.1f} {y_lane:.1f} V {y_mid:.1f} '
+            f'H {anchor_cx:.1f} V {y_supply:.1f}" class="ctrl-link" fill="none"/>'
+        )
+
+
+def _render_oa(svg: _Svg, model: LoopModel, oa_cx, band_top, top_y):
+    """Draw the outdoor-air and relief branches above the supply band.
+
+    The intake chain (Outdoor Air source -> OA equipment) enters from the left
+    and drops into the OA mixer; the relief chain (relief equipment -> Relief
+    Air outlet) leaves to the right. Each item is sized individually so a DOAS
+    box or a long node label never collides with its neighbours, and small
+    arrowheads mark the airflow direction so the two streams read distinctly.
     """
     oa_y = band_top - OA_H / 2 - 4
     drop_x = oa_cx
     src = model.oa_node or CompInfo.boundary("Outdoor Air")
     relief = model.relief_node or CompInfo.boundary("Relief Air")
 
-    # Equipment chain sits to the left of the drop point, sized per item so a
-    # DOAS box or a long node label never collides with its neighbours.
+    # --- intake: Outdoor Air source + OA equipment, left of the drop ---
     chain = [src] + model.oa_components
     widths = [_oa_item_width(c) for c in chain]
     total = sum(widths) + H_GAP * (len(chain) - 1)
@@ -1169,18 +1422,34 @@ def _render_oa(svg: _Svg, model: LoopModel, oa_cx, band_top, top_y):
         zip(centers, widths), zip(centers[1:], widths[1:])
     ):
         svg.pipe(a + wa / 2, oa_y, b - wb / 2, oa_y)
-    svg.pipe(centers[-1] + widths[-1] / 2, oa_y, drop_x, oa_y)
+    last_right = centers[-1] + widths[-1] / 2
+    svg.pipe(last_right, oa_y, drop_x, oa_y)
     for comp, cx, item_w in zip(chain, centers, widths):
         svg.box(cx, oa_y, comp, w=item_w, h=48)
+    _oa_flow_arrow(svg, (last_right + drop_x) / 2, oa_y, "right")
 
-    # Drop from the branch down into the OA mixer box on the supply row.
-    svg.pipe(drop_x, oa_y, drop_x, top_y - COMP_H / 2)
+    # --- drop from the branch down into the OA mixer on the supply row ---
+    mixer_top = top_y - COMP_H / 2
+    svg.pipe(drop_x, oa_y, drop_x, mixer_top)
+    _oa_flow_arrow(svg, drop_x, (oa_y + mixer_top) / 2, "down")
 
-    # Relief air branches off to the right of the drop point.
-    relief_w = _oa_item_width(relief)
-    relief_x = drop_x + 36 + relief_w / 2
-    svg.pipe(drop_x, oa_y, relief_x - relief_w / 2, oa_y)
-    svg.box(relief_x, oa_y, relief, w=relief_w, h=48)
+    # --- relief: relief equipment + Relief Air outlet, right of the drop ---
+    relief_chain = model.relief_components + [relief]
+    rwidths = [_oa_item_width(c) for c in relief_chain]
+    x_cursor = drop_x + 36
+    rcenters: list[float] = []
+    for item_w in rwidths:
+        rcenters.append(x_cursor + item_w / 2)
+        x_cursor += item_w + H_GAP
+    first_left = rcenters[0] - rwidths[0] / 2
+    svg.pipe(drop_x, oa_y, first_left, oa_y)
+    _oa_flow_arrow(svg, (drop_x + first_left) / 2, oa_y, "right")
+    for (a, wa), (b, wb) in zip(
+        zip(rcenters, rwidths), zip(rcenters[1:], rwidths[1:])
+    ):
+        svg.pipe(a + wa / 2, oa_y, b - wb / 2, oa_y)
+    for comp, cx, item_w in zip(relief_chain, rcenters, rwidths):
+        svg.box(cx, oa_y, comp, w=item_w, h=48)
 
 
 def _render_supply_branched(
@@ -1380,6 +1649,7 @@ _CSS = """
 .osm-loop .divider {{ stroke: #8b93a0; stroke-width: 1; stroke-dasharray: 5 4; }}
 .osm-loop .band-label {{ fill: #5b6470; font-size: 11px; }}
 .osm-loop .pipe {{ stroke: #3f4753; stroke-width: 2.4; stroke-linecap: round; }}
+.osm-loop .flow-arrow {{ fill: #3f4753; stroke: none; }}
 .osm-loop .ctrl-link {{ stroke: #d97706; stroke-width: 1.6; stroke-dasharray: 4 3; }}
 .osm-loop .box {{ stroke: #9aa3b0; stroke-width: 1.1; filter: drop-shadow(0 1px 1px rgba(0,0,0,0.12)); }}
 .osm-loop .chip {{ fill: #eef2f7; stroke: #9aa3b0; stroke-width: 1.1; }}

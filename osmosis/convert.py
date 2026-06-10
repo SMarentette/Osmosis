@@ -8,6 +8,23 @@ class Convert:
     W_PER_M3_PER_SECOND_TO_W_PER_CFM = 1 / M3_PER_SECOND_TO_CFM
     W_PER_CFM_TO_W_PER_M3_PER_SECOND = M3_PER_SECOND_TO_CFM
 
+    # flow per area
+    M3_S_M2_TO_L_S_M2 = 1000.0
+    L_S_M2_TO_M3_S_M2 = 1 / M3_S_M2_TO_L_S_M2
+    M3_S_M2_TO_CFM_FT2 = 196.85  # 1 m³/(s·m²) = 196.85 cfm/ft²
+    CFM_FT2_TO_M3_S_M2 = 1 / M3_S_M2_TO_CFM_FT2
+    L_S_M2_TO_CFM_FT2 = M3_S_M2_TO_CFM_FT2 / M3_S_M2_TO_L_S_M2  # ~0.19685
+    CFM_FT2_TO_L_S_M2 = 1 / L_S_M2_TO_CFM_FT2
+
+    # liquid flow (US gallons per minute)
+    GPM_TO_CUBIC_METERS_PER_SECOND = 0.0037854118 / 60.0  # ~6.30902e-5
+    CUBIC_METERS_PER_SECOND_TO_GPM = 1 / GPM_TO_CUBIC_METERS_PER_SECOND
+    GPM_TO_L_PER_SECOND = GPM_TO_CUBIC_METERS_PER_SECOND * 1000.0  # ~0.0630902
+    L_PER_SECOND_TO_GPM = 1 / GPM_TO_L_PER_SECOND
+
+    # blower-door pressure exponent: scale infiltration from 75 Pa to 5 Pa
+    PA_FACTOR_75_TO_5 = (5.0 / 75.0) ** 0.6  # ~0.1969 (flow exponent n=0.6)
+
     # area
     M2_TO_FT2 = 10.7639
     FT2_TO_M2 = 1 / M2_TO_FT2
@@ -61,6 +78,51 @@ class Convert:
     @staticmethod
     def w_per_cfm_to_w_per_m3_per_second(value: float) -> float:
         return value * Convert.W_PER_CFM_TO_W_PER_M3_PER_SECOND
+
+    @staticmethod
+    def m3_s_m2_to_l_s_m2(value: float) -> float:
+        return value * Convert.M3_S_M2_TO_L_S_M2
+
+    @staticmethod
+    def l_s_m2_to_m3_s_m2(value: float) -> float:
+        return value * Convert.L_S_M2_TO_M3_S_M2
+
+    @staticmethod
+    def m3_s_m2_to_cfm_ft2(value: float) -> float:
+        return value * Convert.M3_S_M2_TO_CFM_FT2
+
+    @staticmethod
+    def cfm_ft2_to_m3_s_m2(value: float) -> float:
+        return value * Convert.CFM_FT2_TO_M3_S_M2
+
+    @staticmethod
+    def l_s_m2_to_cfm_ft2(value: float) -> float:
+        return value * Convert.L_S_M2_TO_CFM_FT2
+
+    @staticmethod
+    def cfm_ft2_to_l_s_m2(value: float) -> float:
+        return value * Convert.CFM_FT2_TO_L_S_M2
+
+    @staticmethod
+    def gpm_to_cubic_meters_per_second(value: float) -> float:
+        return value * Convert.GPM_TO_CUBIC_METERS_PER_SECOND
+
+    @staticmethod
+    def cubic_meters_per_second_to_gpm(value: float) -> float:
+        return value * Convert.CUBIC_METERS_PER_SECOND_TO_GPM
+
+    @staticmethod
+    def gpm_to_l_per_second(value: float) -> float:
+        return value * Convert.GPM_TO_L_PER_SECOND
+
+    @staticmethod
+    def l_per_second_to_gpm(value: float) -> float:
+        return value * Convert.L_PER_SECOND_TO_GPM
+
+    @staticmethod
+    def pa_75_to_5(value: float) -> float:
+        """Scale a 75 Pa infiltration rate down to 5 Pa via the n=0.6 exponent."""
+        return value * Convert.PA_FACTOR_75_TO_5
 
     @staticmethod
     def m2_to_ft2(value: float) -> float:

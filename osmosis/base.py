@@ -1,6 +1,7 @@
 """Base wrapper for all OpenStudio model objects"""
 
 from __future__ import annotations
+import inspect
 from typing import Any, TypeVar
 
 _T = TypeVar("_T", bound="OsmObject")
@@ -68,6 +69,21 @@ class OsmObject:
             raise AttributeError(f"Cannot add '{type(self).__name__}' to a thermal zone")
         self._os_obj.addToThermalZone(OsmObject.unwrap(zone))
         return self
+
+    @property
+    def is_zone_hvac_component(self) -> bool:
+        """True when this object is any ZoneHVAC equipment type.
+
+        Uses the SDK's ``to_ZoneHVACComponent`` cast, so it recognizes every
+        zone HVAC type — not only those with a registered custom wrapper.
+        """
+        cast = getattr(self._os_obj, "to_ZoneHVACComponent", None)
+        if cast is None:
+            return False
+        try:
+            return cast().is_initialized()
+        except Exception:
+            return False
 
     @property
     def inlet_node(self) -> "OsmObject | None":
@@ -279,12 +295,45 @@ class OsmObject:
             # "get"-prefixed variant below can take precedence when both exist.
             getters.setdefault(attr.lower(), attr)
             if attr.startswith("get") and len(attr) > 3 and attr[3].isupper():
-                getters[attr[3:].lower()] = attr
+                key = attr[3:].lower()
+                existing = getters.get(key)
+                # Prefer the "get"-prefixed accessor (the historical default),
+                # but never let an arg-requiring getX() shadow a no-arg field
+                # accessor like flowperExteriorSurfaceArea() — that variant is
+                # the one attribute access can actually call.
+                if (
+                    existing is None
+                    or not cls._requires_positional_args(os_obj, attr)
+                    or cls._requires_positional_args(os_obj, existing)
+                ):
+                    getters[key] = attr
 
         cls._getter_maps[os_type] = getters
         cls._setter_maps[os_type] = setters
         cls._autosize_maps[os_type] = autosizers
         return getters, setters, autosizers
+
+    @staticmethod
+    def _requires_positional_args(os_obj: Any, attr_name: str) -> bool:
+        """True when calling os_obj.attr_name() needs positional arguments.
+
+        Distinguishes a no-arg IDD field accessor (flowperExteriorSurfaceArea())
+        from a same-named computed method that takes arguments
+        (getFlowPerExteriorSurfaceArea(floorArea, ...)). Falls back to False
+        when the signature can't be introspected, preserving prior behavior.
+        """
+        member = getattr(os_obj, attr_name, None)
+        if not callable(member):
+            return False
+        try:
+            parameters = inspect.signature(member).parameters.values()
+        except (ValueError, TypeError):
+            return False
+        return any(
+            p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+            and p.default is p.empty
+            for p in parameters
+        )
 
     @staticmethod
     def _call_or_value(member: Any) -> Any:

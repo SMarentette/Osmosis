@@ -11,8 +11,8 @@ from .registry import (
     wrap,
     wrap_collection,
 )
-from .air_loop import _attach_erv_to_oa_system
-from .mermaid import _idd_type
+from .air_loop import _attach_erv_to_oa_system, _is_unitary_system, _coils_from_unitary, _fans_from_unitary
+from .mermaid import _idd_type, _is_node
 
 
 @register_custom_wrapper("AirLoopHVACDedicatedOutdoorAirSystem")
@@ -115,6 +115,58 @@ class AirLoopHVACDedicatedOutdoorAirSystem(OsmObject):
                 )
         return self
 
+    def add_to_outdoor_air_intake(
+        self, *components
+    ) -> "AirLoopHVACDedicatedOutdoorAirSystem":
+        """Add components at the outdoor-air intake, upstream of everything else.
+
+        Unlike :meth:`add_to_supply` (which appends toward the loops), this
+        inserts at the outboard OA node so the air hits these components first,
+        straight off the outdoor air::
+
+            doas.add_to_outdoor_air_intake(pre_cooling_coil)
+
+        In ``show()`` these render on the intake coming in from outside the
+        loop, ahead of the heat-recovery ERV. Components are placed so argument
+        order runs outdoor-air-first.
+        """
+        # addToNode on the outboard OA node inserts immediately downstream of
+        # it, so adding in reverse keeps argument order outdoor-air-first.
+        for comp in reversed(components):
+            raw = OsmObject.unwrap(comp)
+            opt = self._raw_oa_system().outboardOANode()
+            if not opt.is_initialized() or not raw.addToNode(opt.get()):
+                name = raw.nameString().strip()
+                idd = _idd_type(raw)
+                label = f"{idd} '{name}'" if name else idd
+                raise ValueError(
+                    f"OpenStudio rejected adding {label} to the DOAS "
+                    "outdoor-air intake."
+                )
+        return self
+
+    def add_to_relief(self, *components) -> "AirLoopHVACDedicatedOutdoorAirSystem":
+        """Add components along the relief (exhaust) path in argument order.
+
+        Air returning from the served loops flows ``return → c1 → ... →
+        outdoors``, so a relief fan or heat-exchanger secondary side can be
+        placed here::
+
+            doas.add_to_relief(relief_fan)
+        """
+        for comp in components:
+            raw = OsmObject.unwrap(comp)
+            opt = self._raw_oa_system().outboardReliefNode()
+            if not opt.is_initialized() or not raw.addToNode(opt.get()):
+                name = raw.nameString().strip()
+                idd = _idd_type(raw)
+                label = f"{idd} '{name}'" if name else idd
+                raise ValueError(
+                    f"OpenStudio rejected adding {label} to the DOAS "
+                    "relief-air path."
+                )
+        return self
+
     def add_air_loop(self, *air_loops) -> "AirLoopHVACDedicatedOutdoorAirSystem":
         """Connect one or more AirLoopHVACs to be served by this DOAS.
 
@@ -197,8 +249,15 @@ class AirLoopHVACDedicatedOutdoorAirSystem(OsmObject):
         return wrap_collection(self._raw_oa_system().oaComponents())
 
     @property
+    def relief_components(self) -> list[OsmObject]:
+        """Equipment on the relief (exhaust) stream, return-air first (no nodes)."""
+        return wrap_collection(
+            [c for c in self._raw_oa_system().reliefComponents() if not _is_node(c)]
+        )
+
+    @property
     def coils(self) -> list[OsmObject]:
-        """All coils on the DOAS outdoor-air path."""
+        """All coils on the DOAS outdoor-air path (direct only; see heating_coils / cooling_coils for coils inside unitary systems)."""
         return [
             component
             for component in self.supply_components
@@ -207,12 +266,49 @@ class AirLoopHVACDedicatedOutdoorAirSystem(OsmObject):
 
     @property
     def fans(self) -> list[OsmObject]:
-        """All fans on the DOAS outdoor-air path."""
-        return [
-            component
-            for component in self.supply_components
-            if type(component).__name__.startswith("Fan")
-        ]
+        """All fans on the DOAS outdoor-air path, including those inside unitary systems."""
+        result = []
+        for comp in self.supply_components:
+            if type(comp).__name__.startswith("Fan"):
+                result.append(comp)
+            elif _is_unitary_system(comp):
+                result.extend(_fans_from_unitary(comp))
+        return result
+
+    @property
+    def unitary_systems(self) -> list[OsmObject]:
+        """All AirLoopHVACUnitarySystem components on the outdoor-air path."""
+        return [c for c in self.supply_components if _is_unitary_system(c)]
+
+    @property
+    def heating_coils(self) -> list[OsmObject]:
+        """All heating coils on the outdoor-air path, including those inside unitary systems."""
+        result = []
+        for comp in self.supply_components:
+            cname = type(comp).__name__
+            if cname.startswith("CoilHeating"):
+                result.append(comp)
+            elif _is_unitary_system(comp):
+                result.extend(
+                    c for c in _coils_from_unitary(comp)
+                    if type(c).__name__.startswith("CoilHeating")
+                )
+        return result
+
+    @property
+    def cooling_coils(self) -> list[OsmObject]:
+        """All cooling coils on the outdoor-air path, including those inside unitary systems."""
+        result = []
+        for comp in self.supply_components:
+            cname = type(comp).__name__
+            if cname.startswith("CoilCooling"):
+                result.append(comp)
+            elif _is_unitary_system(comp):
+                result.extend(
+                    c for c in _coils_from_unitary(comp)
+                    if type(c).__name__.startswith("CoilCooling")
+                )
+        return result
 
     def show(self, width="100%") -> None:
         """Render the DOAS in a Jupyter notebook.

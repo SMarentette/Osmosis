@@ -1,6 +1,6 @@
 """Wrapper for openstudio.model.ThermalZone"""
 from .base import OsmObject
-from .registry import register_custom_wrapper
+from .registry import register_custom_wrapper, wrap, wrap_collection
 
 
 @register_custom_wrapper('ThermalZone')
@@ -10,6 +10,61 @@ class ThermalZone(OsmObject):
     def spaces(self) -> list:
         """Wrapped spaces assigned to this thermal zone."""
         return self._wrap_sdk_result(list(self._os_obj.spaces()))
+
+    @property
+    def thermostat(self):
+        """The zone's ThermostatSetpointDualSetpoint, or None when unset."""
+        opt = self._os_obj.thermostatSetpointDualSetpoint()
+        return wrap(opt.get()) if opt.is_initialized() else None
+
+    @property
+    def heating_thermostat_schedule(self):
+        """The zone's heating setpoint temperature schedule, or None."""
+        return self._thermostat_schedule("heatingSetpointTemperatureSchedule")
+
+    @property
+    def cooling_thermostat_schedule(self):
+        """The zone's cooling setpoint temperature schedule, or None."""
+        return self._thermostat_schedule("coolingSetpointTemperatureSchedule")
+
+    def _thermostat_schedule(self, accessor: str):
+        opt = self._os_obj.thermostatSetpointDualSetpoint()
+        if not opt.is_initialized():
+            return None
+        sched = getattr(opt.get(), accessor)()
+        return wrap(sched.get()) if sched.is_initialized() else None
+
+    def outdoor_air_source(self):
+        """The component supplying outdoor air to this zone.
+
+        Returns the wrapped AirLoopHVAC serving the zone when it sits on one;
+        otherwise the ZoneHVAC equipment that draws its own outdoor air (a
+        PTAC, PTHP, four-pipe fan coil, water-to-air heat pump, unit
+        ventilator, or energy recovery ventilator). Returns ``None`` when
+        nothing supplies outdoor air to the zone.
+
+        When the zone is served by more than one air loop, a list of wrapped
+        air loops is returned instead of a single object.
+        """
+        air_loops = wrap_collection(self._os_obj.airLoopHVACs())
+        if air_loops:
+            return air_loops[0] if len(air_loops) == 1 else air_loops
+
+        for raw_equipment in self._os_obj.equipment():
+            equipment = wrap(raw_equipment)
+            if self._introduces_outdoor_air(equipment):
+                return equipment
+        return None
+
+    @staticmethod
+    def _introduces_outdoor_air(equipment) -> bool:
+        """True when a ZoneHVAC component brings outdoor air into the zone."""
+        if type(equipment).__name__.endswith("EnergyRecoveryVentilator"):
+            return True
+        # OA-mixer-based equipment (PTAC/PTHP/fan coil/WSHP/unit ventilator)
+        # exposes outdoorAirMixerName(); equipment without OA (baseboard,
+        # unit heater) does not have the method at all.
+        return callable(getattr(OsmObject.unwrap(equipment), "outdoorAirMixerName", None))
 
     def add_space(self, space):
         """Add a space to this zone"""

@@ -5,6 +5,13 @@ import openstudio
 from .base import OsmObject
 from .registry import register_custom_wrapper
 
+# Ordered lists of attribute names to probe for each component category.
+# The __getattr__ magic on OsmObject resolves these to SDK getter methods,
+# returning None when the method is not present on a given type.
+_FAN_ATTRS = ("supply_air_fan", "fan", "exhaust_air_fan")
+_HEATING_COIL_ATTRS = ("heating_coil", "supplemental_heating_coil")
+_COOLING_COIL_ATTRS = ("cooling_coil",)
+
 
 class ZoneHVACComponent(OsmObject):
     """Common helpers for zone HVAC equipment wrappers."""
@@ -37,6 +44,32 @@ class ZoneHVACComponent(OsmObject):
         """Add this equipment to a thermal zone and return self."""
         self._os_obj.addToThermalZone(OsmObject.unwrap(zone))
         return self
+
+    def _sub_components(self, prefix: str, attrs: tuple) -> list:
+        result = []
+        for attr in attrs:
+            try:
+                val = getattr(self, attr)
+            except AttributeError:
+                continue
+            if val is not None and type(val).__name__.startswith(prefix):
+                result.append(val)
+        return result
+
+    @property
+    def fans(self) -> list:
+        """All fans on this zone HVAC component."""
+        return self._sub_components("Fan", _FAN_ATTRS)
+
+    @property
+    def heating_coils(self) -> list:
+        """All heating coils on this zone HVAC component."""
+        return self._sub_components("CoilHeating", _HEATING_COIL_ATTRS)
+
+    @property
+    def cooling_coils(self) -> list:
+        """All cooling coils on this zone HVAC component."""
+        return self._sub_components("CoilCooling", _COOLING_COIL_ATTRS)
 
 
 @register_custom_wrapper("ZoneHVACUnitHeater")
@@ -163,3 +196,145 @@ class ZoneHVACWaterToAirHeatPump(ZoneHVACComponent):
             cooling_coil,
             supplemental_heating_coil,
         )
+
+
+@register_custom_wrapper("ZoneHVACEnergyRecoveryVentilator")
+class ZoneHVACEnergyRecoveryVentilator(ZoneHVACComponent):
+    """Zone ERV with supply fan, exhaust fan, and a heat exchanger.
+
+    ``fans`` returns both the supply and exhaust fans.
+    ``heat_exchanger`` is accessible via the normal getter magic.
+
+    Usage::
+
+        erv = model.zone_hvac_energy_recovery_ventilators[0]
+        erv.fans          # [FanOnOff(supply), FanOnOff(exhaust)]
+        erv.heat_exchanger
+    """
+
+    @classmethod
+    def _create_raw_for_manager(cls, raw_model, name, kwargs: dict):
+        heat_exchanger, supply_air_fan, exhaust_air_fan = cls._required(
+            kwargs,
+            "heat_exchanger",
+            "supply_air_fan",
+            "exhaust_air_fan",
+        )
+        return openstudio.model.ZoneHVACEnergyRecoveryVentilator(
+            raw_model,
+            heat_exchanger,
+            supply_air_fan,
+            exhaust_air_fan,
+        )
+
+
+# --- Equipment with a model-only (or model + availability schedule) SDK
+# constructor. Registering them as ZoneHVACComponent subclasses gives the
+# isinstance check, the inherited fans/heating_coils/cooling_coils accessors,
+# and a chainable add_to_thermal_zone. The generic ComponentManager fallback
+# builds the raw object, so no _create_raw_for_manager is needed. Pass any
+# extra fields as snake_case kwargs to create() and they apply as SDK setters.
+
+@register_custom_wrapper("ZoneHVACBaseboardConvectiveElectric")
+class ZoneHVACBaseboardConvectiveElectric(ZoneHVACComponent):
+    """Electric convective baseboard (heating only)."""
+
+
+@register_custom_wrapper("ZoneHVACBaseboardRadiantConvectiveElectric")
+class ZoneHVACBaseboardRadiantConvectiveElectric(ZoneHVACComponent):
+    """Electric radiant/convective baseboard (heating only)."""
+
+
+@register_custom_wrapper("ZoneHVACBaseboardRadiantConvectiveWater")
+class ZoneHVACBaseboardRadiantConvectiveWater(ZoneHVACComponent):
+    """Hot-water radiant/convective baseboard (heating only)."""
+
+
+@register_custom_wrapper("ZoneHVACCoolingPanelRadiantConvectiveWater")
+class ZoneHVACCoolingPanelRadiantConvectiveWater(ZoneHVACComponent):
+    """Chilled-water radiant/convective cooling panel (cooling only)."""
+
+
+@register_custom_wrapper("ZoneHVACDehumidifierDX")
+class ZoneHVACDehumidifierDX(ZoneHVACComponent):
+    """Packaged DX zone dehumidifier."""
+
+
+@register_custom_wrapper("ZoneHVACEvaporativeCoolerUnit")
+class ZoneHVACEvaporativeCoolerUnit(ZoneHVACComponent):
+    """Zone evaporative cooler unit with a supply fan."""
+
+
+@register_custom_wrapper("ZoneHVACHighTemperatureRadiant")
+class ZoneHVACHighTemperatureRadiant(ZoneHVACComponent):
+    """High-temperature gas/electric radiant heater (heating only)."""
+
+
+@register_custom_wrapper("ZoneHVACIdealLoadsAirSystem")
+class ZoneHVACIdealLoadsAirSystem(ZoneHVACComponent):
+    """Ideal loads air system — meets the zone load with unlimited capacity."""
+
+
+@register_custom_wrapper("ZoneHVACLowTempRadiantVarFlow")
+class ZoneHVACLowTempRadiantVarFlow(ZoneHVACComponent):
+    """Low-temperature variable-flow hydronic radiant system."""
+
+
+@register_custom_wrapper("ZoneHVACTerminalUnitVariableRefrigerantFlow")
+class ZoneHVACTerminalUnitVariableRefrigerantFlow(ZoneHVACComponent):
+    """VRF indoor terminal unit (fan + DX heating/cooling coils)."""
+
+
+@register_custom_wrapper("ZoneHVACUnitVentilator")
+class ZoneHVACUnitVentilator(ZoneHVACComponent):
+    """Unit ventilator with a supply fan and optional heating/cooling coils."""
+
+
+# --- Equipment whose SDK constructor needs more than a schedule.
+
+@register_custom_wrapper("ZoneHVACLowTemperatureRadiantElectric")
+class ZoneHVACLowTemperatureRadiantElectric(ZoneHVACComponent):
+    """Low-temperature electric radiant system (heating only)."""
+
+    @classmethod
+    def _create_raw_for_manager(cls, raw_model, name, kwargs: dict):
+        schedule = cls._schedule(raw_model, kwargs)
+        heating_temperature_schedule = (
+            kwargs.pop("heating_temperature_schedule", None)
+            or kwargs.pop("heating_setpoint_temperature_schedule", None)
+        )
+        if heating_temperature_schedule is None:
+            raise TypeError(
+                f"{cls.__name__}.create() missing required kwarg: "
+                "heating_temperature_schedule"
+            )
+        return openstudio.model.ZoneHVACLowTemperatureRadiantElectric(
+            raw_model,
+            schedule,
+            OsmObject.unwrap(heating_temperature_schedule),
+        )
+
+
+@register_custom_wrapper("ZoneHVACLowTempRadiantConstFlow")
+class ZoneHVACLowTempRadiantConstFlow(ZoneHVACComponent):
+    """Low-temperature constant-flow hydronic radiant system.
+
+    Requires prebuilt ``heating_coil`` and ``cooling_coil`` (their water
+    temperature schedules must use Temperature-typed ScheduleTypeLimits).
+    Optional ``hydronic_tubing_length`` sets the tube length in metres.
+    """
+
+    @classmethod
+    def _create_raw_for_manager(cls, raw_model, name, kwargs: dict):
+        schedule = cls._schedule(raw_model, kwargs)
+        heating_coil, cooling_coil = cls._required(
+            kwargs, "heating_coil", "cooling_coil"
+        )
+        length = kwargs.pop("hydronic_tubing_length", None)
+        ctor = openstudio.model.ZoneHVACLowTempRadiantConstFlow
+        if length is None:
+            try:
+                return ctor(raw_model, schedule, heating_coil, cooling_coil)
+            except TypeError:
+                length = 100.0
+        return ctor(raw_model, schedule, heating_coil, cooling_coil, length)
