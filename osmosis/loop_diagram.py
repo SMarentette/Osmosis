@@ -244,6 +244,12 @@ class LoopModel:
     # outdoor-air intake (``oa_components``) feeds the first supply item from
     # outside the loop instead (used by the DOAS).
     show_supply_inlet: bool = True
+    # Sizing parameters surfaced by clicking the central supply/demand divider:
+    # Sizing:Plant for a plant loop, Sizing:System for an air loop, the
+    # Controller:OutdoorAir for a DOAS.
+    sizing_title: str = ""
+    sizing_idd: str = ""
+    sizing_fields: list[tuple[str, str]] = field(default_factory=list)
 
 
 def _supply_items(raw, *, include_oa: bool) -> tuple[list[CompInfo], list[CompInfo], list[CompInfo], bool, CompInfo | None, CompInfo | None]:
@@ -307,9 +313,9 @@ def _supply_items(raw, *, include_oa: bool) -> tuple[list[CompInfo], list[CompIn
                 oa_handles: set = set()
                 try:
                     for oc in oa_raw.oaComponents():
-                        # Skip nodes and the mixer itself; the mixer is drawn
-                        # once, on the supply chain (the OA branch drops into it).
-                        if _is_node(oc) or _is_oa_system(oc):
+                        # Skip the OA system itself; it is drawn on the
+                        # supply chain. Keep nodes so their names are visible.
+                        if _is_oa_system(oc):
                             continue
                         oa_handles.add(str(oc.handle()))
                         oa_components.append(CompInfo.from_raw(oc))
@@ -321,7 +327,7 @@ def _supply_items(raw, *, include_oa: bool) -> tuple[list[CompInfo], list[CompIn
                     # spans both streams, so skip anything already shown on the
                     # intake to avoid drawing it twice.
                     for rc in oa_raw.reliefComponents():
-                        if _is_node(rc) or _is_oa_system(rc):
+                        if _is_oa_system(rc):
                             continue
                         if str(rc.handle()) in oa_handles:
                             continue
@@ -340,6 +346,16 @@ def _supply_items(raw, *, include_oa: bool) -> tuple[list[CompInfo], list[CompIn
         supply.append(CompInfo.from_raw(comp))
 
     return supply, oa_components, relief_components, has_oa, oa_node, relief_node
+
+
+def _sizing_fields(obj) -> list[tuple[str, str]]:
+    """IDD fields of a sizing object, returned safely (empty on any failure)."""
+    if obj is None:
+        return []
+    try:
+        return _component_fields(obj)
+    except (AttributeError, Exception):
+        return []
 
 
 def extract_air_loop(raw, *, minimize_demand: bool = False) -> LoopModel:
@@ -373,13 +389,33 @@ def extract_air_loop(raw, *, minimize_demand: bool = False) -> LoopModel:
         )
         branches.append([summary])
     else:
-        for zone in zones:
-            branch: list[CompInfo] = []
-            term = _zone_terminal(zone)
-            if term is not None:
-                branch.append(CompInfo.from_raw(term))
-            branch.append(CompInfo.from_raw(zone, category="zone"))
-            branches.append(branch)
+        # Trace actual demand branch components (including nodes) via the
+        # splitter/mixer so all connection nodes are visible.
+        _, dem_branches, _ = _branched_side(
+            raw, "demand", min_branches=1, keep_branch_nodes=True
+        )
+        if dem_branches:
+            for branch_raw in dem_branches:
+                branch: list[CompInfo] = []
+                for comp in branch_raw:
+                    if _is_mixer_splitter(comp):
+                        continue
+                    branch.append(CompInfo.from_raw(comp))
+                branches.append(branch)
+        else:
+            # Fallback: just list zones with their terminals
+            for zone in zones:
+                branch = []
+                term = _zone_terminal(zone)
+                if term is not None:
+                    branch.append(CompInfo.from_raw(term))
+                branch.append(CompInfo.from_raw(zone, category="zone"))
+                branches.append(branch)
+
+    try:
+        sizing = raw.sizingSystem()
+    except (AttributeError, Exception):
+        sizing = None
 
     return LoopModel(
         title=raw.nameString().strip() or "Air Loop",
@@ -392,6 +428,9 @@ def extract_air_loop(raw, *, minimize_demand: bool = False) -> LoopModel:
         demand_label="Thermal Zones",
         oa_node=oa_node,
         relief_node=relief_node,
+        sizing_title="System Sizing",
+        sizing_idd=_idd_type(sizing) if sizing is not None else "",
+        sizing_fields=_sizing_fields(sizing),
     )
 
 
@@ -472,9 +511,9 @@ def extract_doas(raw) -> LoopModel:
         intake_raw, treatment_raw = [], comps
 
     oa_components = [
-        CompInfo.from_raw(comp) for comp in intake_raw if not _is_node(comp)
+        CompInfo.from_raw(comp) for comp in intake_raw
     ]
-    supply = _collapse_nodes([CompInfo.from_raw(comp) for comp in treatment_raw])
+    supply = [CompInfo.from_raw(comp) for comp in treatment_raw]
 
     # An outdoor-air mixing point heads the supply row (like the air loop's OA
     # System box): the intake drops into it from outside and the relief loop's
@@ -495,7 +534,7 @@ def extract_doas(raw) -> LoopModel:
     relief_components: list[CompInfo] = []
     try:
         for rc in oa_raw.reliefComponents():
-            if _is_node(rc) or _is_oa_system(rc):
+            if _is_oa_system(rc):
                 continue
             relief_components.append(CompInfo.from_raw(rc))
     except (AttributeError, Exception):
@@ -505,6 +544,13 @@ def extract_doas(raw) -> LoopModel:
         [CompInfo.from_raw(loop, category="airloop")]
         for loop in raw.airLoops()
     ]
+
+    # A DOAS has no sizing object of its own; surface the outdoor-air
+    # controller (min/max OA flow, economizer) instead.
+    try:
+        controller = oa_raw.getControllerOutdoorAir()
+    except (AttributeError, Exception):
+        controller = None
 
     return LoopModel(
         title=raw.nameString().strip() or "DOAS",
@@ -520,6 +566,9 @@ def extract_doas(raw) -> LoopModel:
         demand_label="Air Loops Served",
         demand_inlet="To Air Loops",
         demand_outlet="Return from Loops",
+        sizing_title="Outdoor Air Controller",
+        sizing_idd=_idd_type(controller) if controller is not None else "",
+        sizing_fields=_sizing_fields(controller),
     )
 
 
@@ -551,13 +600,16 @@ def _strip_edge_nodes(comps, *, left=True, right=True):
     return comps
 
 
-def _branched_side(loop, side: str):
+def _branched_side(loop, side: str, *, min_branches: int = 2,
+                   keep_branch_nodes: bool = False):
     """Return ``(pre, branches, post)`` of raw components for a loop side.
 
     ``pre``/``post`` are the common equipment before the splitter and after the
     mixer; ``branches`` is one list per parallel branch. Returns
-    ``(None, [], [])`` when the side has fewer than two parallel branches, in
-    which case the caller should fall back to a single linear chain.
+    ``(None, [], [])`` when the side has fewer than ``min_branches`` parallel
+    branches, in which case the caller should fall back to a single linear
+    chain. When ``keep_branch_nodes`` is set, each branch keeps the connection
+    nodes around its equipment so their names stay visible.
     """
     try:
         splitter = getattr(loop, f"{side}Splitter")()
@@ -566,7 +618,7 @@ def _branched_side(loop, side: str):
     except (AttributeError, Exception):
         return None, [], []
 
-    if len(outlets) < 2:
+    if len(outlets) < min_branches:
         return None, [], []
 
     def _trace(start, end):
@@ -585,14 +637,15 @@ def _branched_side(loop, side: str):
     except (AttributeError, Exception):
         return None, [], []
 
-    pre = _strip_edge_nodes(_trace(inlet_node, splitter), left=False, right=True)
-    post = _strip_edge_nodes(_trace(mixer, outlet_node), left=True, right=False)
+    pre = _trace(inlet_node, splitter)
+    post = _trace(mixer, outlet_node)
 
     branches = []
     for i in range(len(outlets)):
         start = _optional_get(splitter.outletModelObject(i))
         end = _optional_get(mixer.inletModelObject(i))
-        branches.append(_strip_edge_nodes(_trace(start, end)))
+        traced = _trace(start, end)
+        branches.append(traced)
     return pre, branches, post
 
 
@@ -605,8 +658,15 @@ def extract_plant_loop(raw) -> LoopModel:
             items.append(CompInfo.from_raw(comp))
         return items
 
-    def _wrap_branches(branches) -> list[list[CompInfo]]:
-        return [[CompInfo.from_raw(c) for c in branch] for branch in branches]
+    def _wrap_branches(branches, *, drop_nodes: bool = False) -> list[list[CompInfo]]:
+        return [
+            [
+                CompInfo.from_raw(c)
+                for c in branch
+                if not (drop_nodes and _is_node(c))
+            ]
+            for branch in branches
+        ]
 
     managers: list[CompInfo] = []
     try:
@@ -620,23 +680,42 @@ def extract_plant_loop(raw) -> LoopModel:
     except (AttributeError, Exception):
         pass
 
+    def _wrap_chain(components) -> list[CompInfo]:
+        # Keep connection nodes (their names matter) but drop the splitter/mixer
+        # junctions, which are drawn separately as "X" marks.
+        return [
+            CompInfo.from_raw(c) for c in components if not _is_mixer_splitter(c)
+        ]
+
     # Supply side: render parallel branches when present, else a linear chain.
-    sup_pre, sup_branches, sup_post = _branched_side(raw, "supply")
+    # Keep all nodes so their names are visible for inspection.
+    sup_pre, sup_branches, sup_post = _branched_side(raw, "supply",
+                                                      keep_branch_nodes=True)
     if sup_pre is not None:
         supply = []
-        supply_pre = [CompInfo.from_raw(c) for c in sup_pre]
-        supply_branches = _wrap_branches(sup_branches)
-        supply_post = [CompInfo.from_raw(c) for c in sup_post]
+        supply_pre = _wrap_chain(sup_pre)
+        supply_branches = _wrap_branches(sup_branches, drop_nodes=False)
+        supply_post = _wrap_chain(sup_post)
     else:
         supply = _chain(raw.supplyComponents())
         supply_pre, supply_branches, supply_post = [], [], []
 
-    # Demand side: the existing branch renderer already stacks parallel paths.
-    _, dem_branches, _ = _branched_side(raw, "demand")
+    # Demand side: a single coil is the common case. Treat one branch like a
+    # branch too (min_branches=1) and keep its connection nodes so their names
+    # show; the renderer spaces nodes at their true width so the piping stays
+    # continuous instead of breaking up.
+    _, dem_branches, _ = _branched_side(
+        raw, "demand", min_branches=1, keep_branch_nodes=True
+    )
     if dem_branches:
         demand_branches = _wrap_branches(dem_branches)
     else:
-        demand_branches = [_chain(raw.demandComponents())]
+        demand_branches = [_wrap_chain(raw.demandComponents())]
+
+    try:
+        sizing = raw.sizingPlant()
+    except (AttributeError, Exception):
+        sizing = None
 
     return LoopModel(
         title=raw.nameString().strip() or "Plant Loop",
@@ -647,6 +726,9 @@ def extract_plant_loop(raw) -> LoopModel:
         supply_pre=supply_pre,
         supply_branches=supply_branches,
         supply_post=supply_post,
+        sizing_title="Plant Sizing",
+        sizing_idd=_idd_type(sizing) if sizing is not None else "",
+        sizing_fields=_sizing_fields(sizing),
     )
 
 
@@ -757,7 +839,7 @@ COMP_W = 124
 COMP_H = 66
 CHILD_W = 104     # width of boxes nested inside a unitary-system group
 OA_BOX_W = 108    # width of boxes on the outdoor-air branch
-NODE_D = 30
+NODE_D = 24
 H_GAP = 26
 BAND = 118        # thickness of supply/demand bands of the racetrack
 SIDE = 96         # thickness of the left/right bands
@@ -774,7 +856,7 @@ _NAME_CHAR_W = 5.2   # 9.5px regular
 
 def _chip_w(label: str) -> float:
     """Width of a boundary chip sized to fit its label."""
-    return max(96.0, 40.0 + len(label) * 6.2)
+    return max(48.0, 18.0 + len(label) * 5.0)
 
 
 def _esc(text: str) -> str:
@@ -857,17 +939,24 @@ class _Svg:
 
     def node(self, cx: float, cy: float, comp: CompInfo) -> None:
         self._register(comp)
+        label = _ellipsize((comp.name or comp.type_label or "").strip(), 22)
+        text = (
+            f'<text x="0" y="22" text-anchor="middle" class="t-node">'
+            f'{_esc(label)}</text>'
+            if label
+            else ""
+        )
         self.add(
             f'<g class="comp node-comp" data-cid="{comp.cid}" '
             f'transform="translate({cx:.1f},{cy:.1f})">'
             f'<circle r="{NODE_D / 2:.1f}" class="node-hit"/>'
-            f'<circle r="9" fill="#e2e8f0" stroke="#475569" stroke-width="1.3"/>'
-            f'<path d="M-4,-4 L4,4 M-4,4 L4,-4" stroke="#475569" '
-            f'stroke-width="1.3" fill="none"/></g>'
+            f'<circle r="7" fill="#e2e8f0" stroke="#475569" stroke-width="1.3"/>'
+            f'<path d="M-3,-3 L3,3 M-3,3 L3,-3" stroke="#475569" '
+            f'stroke-width="1.3" fill="none"/>{text}</g>'
         )
 
     def boundary_chip(
-        self, cx: float, cy: float, comp: CompInfo, *, h: float = 40,
+        self, cx: float, cy: float, comp: CompInfo, *, h: float = 24,
     ) -> None:
         """A small rounded pill with a node dot and centered label."""
         self._register(comp)
@@ -880,23 +969,56 @@ class _Svg:
             f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h}" '
             f'rx="{h / 2:.0f}" class="chip"/>'
         )
-        dot_x = x + 14
+        dot_x = x + 10
         self.add(
-            f'<circle cx="{dot_x:.1f}" cy="{cy:.1f}" r="4.5" fill="#cbd2db" '
-            f'stroke="#64748b" stroke-width="1.2"/>'
+            f'<circle cx="{dot_x:.1f}" cy="{cy:.1f}" r="3.5" fill="#cbd2db" '
+            f'stroke="#64748b" stroke-width="1.0"/>'
         )
         self.add(
-            f'<text x="{x + 24:.1f}" y="{cy + 3.5:.1f}" class="t-chip">'
+            f'<text x="{x + 18:.1f}" y="{cy + 3.5:.1f}" class="t-chip">'
             f"{_esc(label)}</text>"
         )
         self.add("</g>")
+
+    def oa_arrow(
+        self, cx: float, cy: float, label: str, direction: str = "right",
+    ) -> None:
+        """A sleek arrow indicator for outdoor air intake or relief exhaust.
+
+        ``direction`` is 'right' (intake flowing into the loop) or 'left'
+        (relief flowing out to exhaust).
+        """
+        # Arrow dimensions
+        shaft_len = 22
+        head = 7
+        if direction == "right":
+            # Arrow pointing right: shaft starts left, head on right
+            sx = cx - shaft_len / 2
+            ex = cx + shaft_len / 2
+            d = (f"M {sx:.1f} {cy:.1f} L {ex:.1f} {cy:.1f} "
+                 f"M {ex - head:.1f} {cy - head / 2:.1f} L {ex:.1f} {cy:.1f} "
+                 f"L {ex - head:.1f} {cy + head / 2:.1f}")
+        else:
+            # Arrow pointing left: shaft starts right, head on left
+            sx = cx + shaft_len / 2
+            ex = cx - shaft_len / 2
+            d = (f"M {sx:.1f} {cy:.1f} L {ex:.1f} {cy:.1f} "
+                 f"M {ex + head:.1f} {cy - head / 2:.1f} L {ex:.1f} {cy:.1f} "
+                 f"L {ex + head:.1f} {cy + head / 2:.1f}")
+        self.add(
+            f'<g class="oa-arrow">'
+            f'<path d="{d}" stroke="#0e7490" stroke-width="2.2" fill="none" '
+            f'stroke-linecap="round" stroke-linejoin="round"/>'
+            f'<text x="{cx:.1f}" y="{cy - 12:.1f}" text-anchor="middle" '
+            f'class="t-oa-label">{_esc(label)}</text></g>'
+        )
 
     def box(
         self, cx: float, cy: float, comp: CompInfo, *,
         w: float = COMP_W, h: float = COMP_H,
     ) -> None:
         if comp.category == "boundary":
-            self.boundary_chip(cx, cy, comp, h=min(h, 44))
+            self.boundary_chip(cx, cy, comp, h=min(h, 30))
             return
         self._register(comp)
         accent = _ACCENT.get(comp.category, "#475569")
@@ -1024,21 +1146,43 @@ def _oa_item_width(comp: CompInfo) -> float:
     return OA_BOX_W
 
 
-CHIP_W = 92        # width of inlet/outlet boundary chips
+CHIP_W = 72        # width of inlet/outlet boundary chips
 BRANCH_CLEAR = 40  # horizontal clearance between a splitter/mixer and branches
 
 
+def _chain_width(items: list[CompInfo], child_w: float = CHILD_W) -> float:
+    """Total width of a horizontal run of items at their true item widths."""
+    if not items:
+        return 0.0
+    return sum(_item_width(c, child_w) for c in items) + (len(items) - 1) * H_GAP
+
+
+def _layout_centers(
+    items: list[CompInfo], region_left: float, region_w: float,
+    child_w: float = CHILD_W,
+) -> list[tuple[CompInfo, float, float]]:
+    """Place *items* left-to-right, centered in a region; return (comp, cx, w)."""
+    widths = [_item_width(c, child_w) for c in items]
+    chain_w = sum(widths) + (len(items) - 1) * H_GAP
+    cursor = region_left + max(0.0, (region_w - chain_w) / 2)
+    out: list[tuple[CompInfo, float, float]] = []
+    for comp, w in zip(items, widths):
+        out.append((comp, cursor + w / 2, w))
+        cursor += w + H_GAP
+    return out
+
+
 def _branch_chain_w(branches: list[list[CompInfo]]) -> float:
-    """Width of the widest parallel branch chain."""
-    max_len = max((len(b) for b in branches), default=1) or 1
-    return max_len * COMP_W + (max_len - 1) * H_GAP
+    """Width of the widest parallel branch chain (at true item widths)."""
+    return max((_chain_width(b) for b in branches), default=COMP_W) or COMP_W
 
 
 def _branched_span(pre, branches, post) -> float:
     """Horizontal width consumed by a branched (splitter/mixer) side."""
     return (
         2 * CHIP_W
-        + (len(pre) + len(post)) * (COMP_W + H_GAP)
+        + _chain_width(pre) + _chain_width(post)
+        + 2 * (H_GAP if pre else 0) + 2 * (H_GAP if post else 0)
         + 2 * NODE_D                      # splitter + mixer
         + 2 * BRANCH_CLEAR                # clearance either side of branches
         + _branch_chain_w(branches)
@@ -1078,28 +1222,27 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
 
     # Demand layout: splitter + stacked branches + mixer (drawn right->left).
     n_branches = len(model.demand_branches)
-    branch_lengths = [len(b) for b in model.demand_branches] or [0]
-    max_branch_len = max(branch_lengths) if branch_lengths else 0
+    max_branch_w = max(
+        (_chain_width(b) for b in model.demand_branches), default=0.0
+    )
     demand_inner = (
         _chip_w(model.demand_inlet)
         + _chip_w(model.demand_outlet)
         + 2 * (NODE_D + 2 * BRANCH_CLEAR)  # splitter/mixer + clearances
-        + max_branch_len * (COMP_W + H_GAP)
+        + max_branch_w
+        + 2 * H_GAP
     )
 
     inner_w = max(supply_req, demand_inner, 360)
 
-    # The DOAS relief lane (exhaust terminal + relief equipment + return
-    # terminal) sits above the supply row; widen the canvas to fit it.
+    # The DOAS relief lane (exhaust arrow + relief equipment + return arrow)
+    # sits above the supply row; widen the canvas to fit it.
     if model.relief_lane:
-        relief_lane = (
-            [CompInfo.boundary(model.relief_air_label)]
-            + model.relief_components
-            + [CompInfo.boundary(model.relief_return_label)]
-        )
+        ARROW_W_CALC = 44
         relief_lane_need = (
-            sum(_oa_item_width(c) for c in relief_lane)
-            + H_GAP * (len(relief_lane) - 1)
+            2 * (ARROW_W_CALC + H_GAP)  # exhaust and return arrows
+            + sum(_oa_item_width(c) for c in model.relief_components)
+            + H_GAP * max(0, len(model.relief_components) - 1)
             + 40
         )
         inner_w = max(inner_w, relief_lane_need)
@@ -1108,11 +1251,12 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
     # loop) or OA mixing box (DOAS); widen the canvas when the chain would
     # otherwise run off the left edge.
     if (model.has_oa or model.relief_lane) and not supply_branched:
-        oa_chain = [model.oa_node or CompInfo.boundary("Outdoor Air")]
-        oa_chain += model.oa_components
+        oa_chain = model.oa_components
+        ARROW_W = 44
         oa_need = (
-            sum(_oa_item_width(c) for c in oa_chain)
-            + H_GAP * (len(oa_chain) - 1)
+            ARROW_W + H_GAP  # arrow indicator
+            + sum(_oa_item_width(c) for c in oa_chain)
+            + H_GAP * max(0, len(oa_chain) - 1)
             + 46  # gap between the chain and the drop into the mixer
         )
         offset = None
@@ -1133,13 +1277,12 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
             # Air loop only: the relief chain runs to the right of the OA mixer;
             # grow the canvas so relief equipment is not clipped on the right.
             if model.has_oa:
-                relief_chain = model.relief_components + [
-                    model.relief_node or CompInfo.boundary("Relief Air")
-                ]
+                relief_chain = model.relief_components
                 relief_need = (
                     36
                     + sum(_oa_item_width(c) for c in relief_chain)
-                    + H_GAP * (len(relief_chain) - 1)
+                    + H_GAP * max(0, len(relief_chain) - 1)
+                    + ARROW_W + H_GAP  # arrow indicator at end
                 )
                 span_start = PAD + SIDE + (inner_w - supply_span) / 2
                 oa_cx = span_start + offset
@@ -1214,6 +1357,32 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
             f'<text x="{hole_x + 14:.1f}" y="{mid + 16:.1f}" class="band-label">'
             f"{_esc(model.demand_label)}</text>"
         )
+        # Clicking the divider opens the loop's sizing parameters. A pill in the
+        # center of the hollow marks it as interactive.
+        if model.sizing_title:
+            sizing = CompInfo(
+                cid="z" + uuid.uuid4().hex[:10],
+                name=model.sizing_title,
+                type_label=model.sizing_title,
+                idd=model.sizing_idd,
+                category="manager",
+                fields=model.sizing_fields,
+            )
+            svg._register(sizing)
+            pill_w, pill_h = 168.0, 30.0
+            px = hole_x + hole_w / 2 - pill_w / 2
+            py = mid - pill_h / 2
+            svg.add(f'<g class="comp sizing-hit" data-cid="{sizing.cid}">')
+            svg.add(
+                f'<rect x="{px:.1f}" y="{py:.1f}" width="{pill_w:.1f}" '
+                f'height="{pill_h:.1f}" rx="15" class="sizing-pill"/>'
+            )
+            svg.add(
+                f'<text x="{hole_x + hole_w / 2:.1f}" y="{mid + 4:.1f}" '
+                f'class="sizing-pill-text" text-anchor="middle">'
+                f'ⓘ {_esc(model.sizing_title)}</text>'
+            )
+            svg.add("</g>")
 
     # --- supply piping + components ---
     oa_cx = None  # x-center of the OA mixing box, shared with the relief loop
@@ -1312,27 +1481,40 @@ def _oa_flow_arrow(svg: _Svg, cx: float, cy: float, kind: str) -> None:
 def _render_doas_intake(svg: _Svg, model: LoopModel, oa_cx, oa_y, top_y):
     """Draw the outdoor-air intake coming in from outside the loop.
 
-    Outdoor Air enters at the left, passes through any intake equipment (e.g. a
-    pre-cooling coil added via ``add_to_outdoor_air_intake``), and drops down
-    into the OA mixing box on the supply row.
+    Outdoor Air enters at the left with a sleek arrow, passes through any
+    intake equipment (with nodes between each), and drops down into the OA
+    mixing box on the supply row.
     """
-    src = CompInfo.boundary("Outdoor Air")
-    chain = [src] + model.oa_components
-    widths = [_oa_item_width(c) for c in chain]
-    total = sum(widths) + H_GAP * (len(chain) - 1)
-    x_cursor = oa_cx - 46 - total
-    centers: list[float] = []
-    for w in widths:
-        centers.append(x_cursor + w / 2)
-        x_cursor += w + H_GAP
-    for (a, wa), (b, wb) in zip(zip(centers, widths), zip(centers[1:], widths[1:])):
-        svg.pipe(a + wa / 2, oa_y, b - wb / 2, oa_y)
-    last_right = centers[-1] + widths[-1] / 2
-    svg.pipe(last_right, oa_y, oa_cx, oa_y)
-    _oa_flow_arrow(svg, (last_right + oa_cx) / 2, oa_y, "right")
-    for comp, cx, w in zip(chain, centers, widths):
-        h = 44 if comp.category == "boundary" else 48
-        svg.box(cx, oa_y, comp, w=w, h=h)
+    chain = model.oa_components  # already includes nodes from extraction
+    ARROW_W = 44
+    if chain:
+        widths = [_oa_item_width(c) for c in chain]
+        total = sum(widths) + H_GAP * (len(chain) - 1)
+        x_cursor = oa_cx - 46 - total
+        centers: list[float] = []
+        for w in widths:
+            centers.append(x_cursor + w / 2)
+            x_cursor += w + H_GAP
+        # Arrow to the left
+        arrow_cx = centers[0] - widths[0] / 2 - H_GAP - ARROW_W / 2
+        svg.oa_arrow(arrow_cx, oa_y, "Outdoor Air", direction="right")
+        svg.pipe(arrow_cx + ARROW_W / 2, oa_y, centers[0] - widths[0] / 2, oa_y)
+        for (a, wa), (b, wb) in zip(zip(centers, widths), zip(centers[1:], widths[1:])):
+            svg.pipe(a + wa / 2, oa_y, b - wb / 2, oa_y)
+        last_right = centers[-1] + widths[-1] / 2
+        svg.pipe(last_right, oa_y, oa_cx, oa_y)
+        _oa_flow_arrow(svg, (last_right + oa_cx) / 2, oa_y, "right")
+        for comp, cx, w in zip(chain, centers, widths):
+            if comp.category == "node":
+                svg.node(cx, oa_y, comp)
+            else:
+                svg.box(cx, oa_y, comp, w=w, h=48)
+    else:
+        # No intake components; just an arrow dropping into the mixer
+        arrow_cx = oa_cx - 60
+        svg.oa_arrow(arrow_cx, oa_y, "Outdoor Air", direction="right")
+        svg.pipe(arrow_cx + ARROW_W / 2, oa_y, oa_cx, oa_y)
+        _oa_flow_arrow(svg, (arrow_cx + oa_cx) / 2, oa_y, "right")
 
     # Drop from the intake down into the OA mixing box on the supply row.
     mix_top = top_y - COMP_H / 2
@@ -1345,39 +1527,60 @@ def _render_doas_relief(
 ):
     """Draw the DOAS relief loop above the outdoor-air treatment chain.
 
-    The served loops' return air enters at the right (``relief_return_label``),
-    flows right -> left through the relief equipment, and leaves at the left
-    (``relief_air_label``) exhaust. The lane reads as the reverse of flow order
-    (exhaust on the left, return on the right). The shared air-to-air ERV sits
+    The served loops' return air enters at the right with an arrow indicator,
+    flows right -> left through the relief equipment (with nodes between), and
+    leaves at the left with an exhaust arrow. The shared air-to-air ERV sits
     on this loop; a dashed heat-recovery connector ties it down to the OA mixing
-    box on the supply row, showing it preconditions the incoming outdoor air
-    with heat collected from the return.
+    box on the supply row.
     """
-    exhaust = CompInfo.boundary(model.relief_air_label)
-    ret = CompInfo.boundary(model.relief_return_label)
+    ARROW_W = 44
 
     # Lane order is left (exhaust) -> right (return): the reverse of the
     # return -> exhaust flow order held in ``relief_components``.
-    lane = [exhaust] + list(reversed(model.relief_components)) + [ret]
+    lane = list(reversed(model.relief_components))
     widths = [_oa_item_width(c) for c in lane]
-    total = sum(widths) + H_GAP * (len(lane) - 1)
+    # Reserve space for arrows on both ends
+    total = (
+        ARROW_W + H_GAP  # exhaust arrow on left
+        + sum(widths) + H_GAP * max(0, len(lane) - 1)
+        + H_GAP + ARROW_W  # return arrow on right
+    )
     start = inner_left + max(0.0, ((inner_right - inner_left) - total) / 2)
 
+    # Left exhaust arrow
+    exhaust_cx = start + ARROW_W / 2
+    svg.oa_arrow(exhaust_cx, rel_y, model.relief_air_label, direction="left")
+
+    # Place components
     centers: list[float] = []
-    x = start
+    x = start + ARROW_W + H_GAP
     for w in widths:
         centers.append(x + w / 2)
         x += w + H_GAP
 
-    # Connecting pipe across the lane, with left-pointing flow arrows.
+    # Right return arrow
+    return_cx = x + ARROW_W / 2
+    svg.oa_arrow(return_cx, rel_y, model.relief_return_label, direction="left")
+
+    # Connect exhaust arrow to first component
+    if centers:
+        svg.pipe(exhaust_cx + ARROW_W / 2, rel_y, centers[0] - widths[0] / 2, rel_y)
+        # Connect last component to return arrow
+        svg.pipe(centers[-1] + widths[-1] / 2, rel_y, return_cx - ARROW_W / 2, rel_y)
+    else:
+        svg.pipe(exhaust_cx + ARROW_W / 2, rel_y, return_cx - ARROW_W / 2, rel_y)
+
+    # Inter-component pipes with flow arrows
     for (a, wa), (b, wb) in zip(zip(centers, widths), zip(centers[1:], widths[1:])):
         svg.pipe(a + wa / 2, rel_y, b - wb / 2, rel_y)
         _oa_flow_arrow(svg, (a + wa / 2 + b - wb / 2) / 2, rel_y, "left")
 
     erv_lane_cx = None
     for comp, cx, w in zip(lane, centers, widths):
-        h = 44 if comp.category == "boundary" else 48
-        svg.box(cx, rel_y, comp, w=w, h=h)
+        if comp.category == "node":
+            svg.node(cx, rel_y, comp)
+        else:
+            svg.box(cx, rel_y, comp, w=w, h=48)
         if comp.category == "erv":
             erv_lane_cx = cx
 
@@ -1398,58 +1601,94 @@ def _render_doas_relief(
 def _render_oa(svg: _Svg, model: LoopModel, oa_cx, band_top, top_y):
     """Draw the outdoor-air and relief branches above the supply band.
 
-    The intake chain (Outdoor Air source -> OA equipment) enters from the left
-    and drops into the OA mixer; the relief chain (relief equipment -> Relief
-    Air outlet) leaves to the right. Each item is sized individually so a DOAS
-    box or a long node label never collides with its neighbours, and small
-    arrowheads mark the airflow direction so the two streams read distinctly.
+    The intake chain enters from the left with a sleek arrow indicator and
+    drops into the OA mixer; the relief chain leaves to the right with an
+    arrow indicating exhaust. All nodes between components are shown so their
+    names can be inspected.
     """
     oa_y = band_top - OA_H / 2 - 4
     drop_x = oa_cx
-    src = model.oa_node or CompInfo.boundary("Outdoor Air")
-    relief = model.relief_node or CompInfo.boundary("Relief Air")
 
-    # --- intake: Outdoor Air source + OA equipment, left of the drop ---
-    chain = [src] + model.oa_components
-    widths = [_oa_item_width(c) for c in chain]
-    total = sum(widths) + H_GAP * (len(chain) - 1)
-    x_cursor = drop_x - 46 - total
-    centers: list[float] = []
-    for item_w in widths:
-        centers.append(x_cursor + item_w / 2)
-        x_cursor += item_w + H_GAP
-    for (a, wa), (b, wb) in zip(
-        zip(centers, widths), zip(centers[1:], widths[1:])
-    ):
-        svg.pipe(a + wa / 2, oa_y, b - wb / 2, oa_y)
-    last_right = centers[-1] + widths[-1] / 2
-    svg.pipe(last_right, oa_y, drop_x, oa_y)
-    for comp, cx, item_w in zip(chain, centers, widths):
-        svg.box(cx, oa_y, comp, w=item_w, h=48)
-    _oa_flow_arrow(svg, (last_right + drop_x) / 2, oa_y, "right")
+    # --- intake: arrow + OA equipment + nodes, left of the drop ---
+    # Use the oa_node's label if it has one; otherwise default.
+    oa_label = "Outdoor Air"
+    if model.oa_node and model.oa_node.type_label:
+        oa_label = model.oa_node.type_label
+
+    chain = model.oa_components  # nodes already included from extraction
+    ARROW_W = 44  # space reserved for the arrow indicator
+    if chain:
+        widths = [_oa_item_width(c) for c in chain]
+        total = sum(widths) + H_GAP * (len(chain) - 1)
+        x_cursor = drop_x - 46 - total
+        centers: list[float] = []
+        for item_w in widths:
+            centers.append(x_cursor + item_w / 2)
+            x_cursor += item_w + H_GAP
+        # Draw the arrow to the left of the first component
+        arrow_cx = centers[0] - widths[0] / 2 - H_GAP - ARROW_W / 2
+        svg.oa_arrow(arrow_cx, oa_y, oa_label, direction="right")
+        svg.pipe(arrow_cx + ARROW_W / 2, oa_y, centers[0] - widths[0] / 2, oa_y)
+        # Inter-component pipes
+        for (a, wa), (b, wb) in zip(
+            zip(centers, widths), zip(centers[1:], widths[1:])
+        ):
+            svg.pipe(a + wa / 2, oa_y, b - wb / 2, oa_y)
+        last_right = centers[-1] + widths[-1] / 2
+        svg.pipe(last_right, oa_y, drop_x, oa_y)
+        for comp, cx, item_w in zip(chain, centers, widths):
+            if comp.category == "node":
+                svg.node(cx, oa_y, comp)
+            else:
+                svg.box(cx, oa_y, comp, w=item_w, h=48)
+        _oa_flow_arrow(svg, (last_right + drop_x) / 2, oa_y, "right")
+    else:
+        # No OA equipment; just an arrow dropping into the mixer
+        arrow_cx = drop_x - 60
+        svg.oa_arrow(arrow_cx, oa_y, oa_label, direction="right")
+        svg.pipe(arrow_cx + ARROW_W / 2, oa_y, drop_x, oa_y)
+        _oa_flow_arrow(svg, (arrow_cx + drop_x) / 2, oa_y, "right")
 
     # --- drop from the branch down into the OA mixer on the supply row ---
     mixer_top = top_y - COMP_H / 2
     svg.pipe(drop_x, oa_y, drop_x, mixer_top)
     _oa_flow_arrow(svg, drop_x, (oa_y + mixer_top) / 2, "down")
 
-    # --- relief: relief equipment + Relief Air outlet, right of the drop ---
-    relief_chain = model.relief_components + [relief]
-    rwidths = [_oa_item_width(c) for c in relief_chain]
-    x_cursor = drop_x + 36
-    rcenters: list[float] = []
-    for item_w in rwidths:
-        rcenters.append(x_cursor + item_w / 2)
-        x_cursor += item_w + H_GAP
-    first_left = rcenters[0] - rwidths[0] / 2
-    svg.pipe(drop_x, oa_y, first_left, oa_y)
-    _oa_flow_arrow(svg, (drop_x + first_left) / 2, oa_y, "right")
-    for (a, wa), (b, wb) in zip(
-        zip(rcenters, rwidths), zip(rcenters[1:], rwidths[1:])
-    ):
-        svg.pipe(a + wa / 2, oa_y, b - wb / 2, oa_y)
-    for comp, cx, item_w in zip(relief_chain, rcenters, rwidths):
-        svg.box(cx, oa_y, comp, w=item_w, h=48)
+    # --- relief: relief equipment + arrow exhaust indicator, right of the drop ---
+    relief_label = "Relief Air"
+    if model.relief_node and model.relief_node.type_label:
+        relief_label = model.relief_node.type_label
+
+    relief_chain = model.relief_components
+    if relief_chain:
+        rwidths = [_oa_item_width(c) for c in relief_chain]
+        x_cursor = drop_x + 36
+        rcenters: list[float] = []
+        for item_w in rwidths:
+            rcenters.append(x_cursor + item_w / 2)
+            x_cursor += item_w + H_GAP
+        first_left = rcenters[0] - rwidths[0] / 2
+        svg.pipe(drop_x, oa_y, first_left, oa_y)
+        _oa_flow_arrow(svg, (drop_x + first_left) / 2, oa_y, "right")
+        for (a, wa), (b, wb) in zip(
+            zip(rcenters, rwidths), zip(rcenters[1:], rwidths[1:])
+        ):
+            svg.pipe(a + wa / 2, oa_y, b - wb / 2, oa_y)
+        for comp, cx, item_w in zip(relief_chain, rcenters, rwidths):
+            if comp.category == "node":
+                svg.node(cx, oa_y, comp)
+            else:
+                svg.box(cx, oa_y, comp, w=item_w, h=48)
+        # Arrow at the end indicating exhaust
+        last_right = rcenters[-1] + rwidths[-1] / 2
+        arrow_cx = last_right + H_GAP + ARROW_W / 2
+        svg.pipe(last_right, oa_y, arrow_cx - ARROW_W / 2, oa_y)
+        svg.oa_arrow(arrow_cx, oa_y, relief_label, direction="right")
+    else:
+        # No relief equipment; just an arrow out
+        arrow_cx = drop_x + 60
+        svg.pipe(drop_x, oa_y, arrow_cx - ARROW_W / 2, oa_y)
+        svg.oa_arrow(arrow_cx, oa_y, relief_label, direction="right")
 
 
 def _render_supply_branched(
@@ -1457,10 +1696,11 @@ def _render_supply_branched(
 ) -> float:
     """Draw a plant supply side as splitter -> stacked branches -> mixer.
 
-    Flow runs left -> right: Supply Inlet, any common ``supply_pre`` equipment,
-    the splitter, the parallel branches, the mixer, any common ``supply_post``
-    equipment, and the Supply Outlet. Returns the x center of the supply-outlet
-    chip (used to anchor the setpoint-manager link).
+    The Supply Inlet and its pump (``supply_pre``) are anchored to the left of
+    the loop's top pipe; the Supply Outlet and any ``supply_post`` equipment to
+    the right; and the splitter -> parallel branches -> mixer are centered in
+    the gap between them. Returns the x center of the supply-outlet chip (used
+    to anchor the setpoint-manager link).
     """
     branches = model.supply_branches
     n = len(branches)
@@ -1480,36 +1720,45 @@ def _render_supply_branched(
     chain_w = _branch_chain_w(branches)
     si_w = _chip_w(si.type_label)
     so_w = _chip_w(so.type_label)
-    # Actual width the spine will consume, used to center it in the inner area.
-    content = (
-        si_w + so_w
-        + (len(pre) + len(post)) * (COMP_W + H_GAP)
-        + NODE_D + 3 * BRANCH_CLEAR
-        + chain_w
-        + H_GAP
-    )
-    avail = inner_right - inner_left
-    start = inner_left + max(0.0, (avail - content) / 2)
 
-    # Supply inlet chip, fed from the left rounded corner.
-    si_x = start + si_w / 2
-    svg.pipe(left_x + CORNER_R, y, si_x - si_w / 2, y)
-    svg.box(si_x, y, si, h=46)
-    prev_right = si_x + si_w / 2
-
-    # Common pre-splitter equipment (e.g. the loop pump).
+    # --- left cluster: Supply Inlet + inlet node + pump, on the left ---
+    si_x = inner_left + si_w / 2
+    pre_positions: list[tuple[CompInfo, float, float]] = []
+    left_edge = si_x + si_w / 2
     for comp in pre:
-        cx = prev_right + H_GAP + COMP_W / 2
-        svg.pipe(prev_right, y, cx - COMP_W / 2, y)
-        _place_item(svg, comp, cx, y)
-        prev_right = cx + COMP_W / 2
+        w = _item_width(comp, CHILD_W)
+        cx = left_edge + H_GAP + w / 2
+        pre_positions.append((comp, cx, w))
+        left_edge = cx + w / 2
 
-    split_x = prev_right + BRANCH_CLEAR + NODE_D / 2
-    svg.pipe(prev_right, y, split_x, y)
+    # --- right cluster: outlet pipe/node + Supply Outlet, on the right ---
+    so_x = inner_right - so_w / 2
+    post_positions: list[tuple[CompInfo, float, float]] = []
+    cursor = so_x - so_w / 2
+    for comp in reversed(post):
+        w = _item_width(comp, CHILD_W)
+        cx = cursor - H_GAP - w / 2
+        post_positions.append((comp, cx, w))
+        cursor = cx - w / 2
+    right_cluster_left = cursor
 
-    branch_left = split_x + BRANCH_CLEAR
+    # --- middle: splitter -> stacked branches -> mixer, centered in the gap ---
+    needed = 2 * NODE_D + 2 * BRANCH_CLEAR + chain_w
+    mid_start = left_edge + max(0.0, ((right_cluster_left - left_edge) - needed) / 2)
+    split_x = mid_start + NODE_D / 2
+    branch_left = split_x + NODE_D / 2 + BRANCH_CLEAR
     branch_right = branch_left + chain_w
     mix_x = branch_right + BRANCH_CLEAR + NODE_D / 2
+
+    # Left cluster piping + boxes.
+    svg.pipe(left_x + CORNER_R, y, si_x - si_w / 2, y)
+    svg.box(si_x, y, si, h=30)
+    prev_right = si_x + si_w / 2
+    for comp, cx, w in pre_positions:
+        svg.pipe(prev_right, y, cx - w / 2, y)
+        _place_item(svg, comp, cx, y)
+        prev_right = cx + w / 2
+    svg.pipe(prev_right, y, split_x, y)
 
     # Stack the parallel branches vertically, centered on the supply pipe.
     total = n * BRANCH_ROW_H
@@ -1518,36 +1767,28 @@ def _render_supply_branched(
         by = first_y + bi * BRANCH_ROW_H
         svg.pipe(split_x, y, split_x, by)
         svg.pipe(mix_x, by, mix_x, y)
-        items = branch
-        if items:
-            count = len(items)
-            w = COMP_W
-            cw = count * w + (count - 1) * H_GAP
-            cstart = branch_left + (chain_w - cw) / 2 + w / 2
-            cs = [cstart + i * (w + H_GAP) for i in range(count)]
-            svg.pipe(split_x, by, cs[0] - w / 2, by)
-            for i in range(count - 1):
-                svg.pipe(cs[i] + w / 2, by, cs[i + 1] - w / 2, by)
-            svg.pipe(cs[-1] + w / 2, by, mix_x, by)
-            for comp, cx in zip(items, cs):
+        if branch:
+            xs = _layout_centers(branch, branch_left, chain_w)
+            svg.pipe(split_x, by, xs[0][1] - xs[0][2] / 2, by)
+            for (_ca, ax, wa), (_cb, bx, wb) in zip(xs, xs[1:]):
+                svg.pipe(ax + wa / 2, by, bx - wb / 2, by)
+            svg.pipe(xs[-1][1] + xs[-1][2] / 2, by, mix_x, by)
+            for comp, cx, _w in xs:
                 _place_item(svg, comp, cx, by)
         else:
             svg.pipe(split_x, by, mix_x, by)
 
     svg.node(split_x, y, splitter)
     svg.node(mix_x, y, mixer)
+
+    # Right cluster piping + boxes (post equipment runs left -> right to the outlet).
     prev_right = mix_x
-
-    # Common post-mixer equipment.
-    for comp in post:
-        cx = prev_right + H_GAP + COMP_W / 2
-        svg.pipe(prev_right, y, cx - COMP_W / 2, y)
+    for comp, cx, w in reversed(post_positions):
+        svg.pipe(prev_right, y, cx - w / 2, y)
         _place_item(svg, comp, cx, y)
-        prev_right = cx + COMP_W / 2
-
-    so_x = prev_right + H_GAP + so_w / 2
+        prev_right = cx + w / 2
     svg.pipe(prev_right, y, so_x - so_w / 2, y)
-    svg.box(so_x, y, so, h=46)
+    svg.box(so_x, y, so, h=30)
     svg.pipe(so_x + so_w / 2, y, right_x - CORNER_R, y)
     return so_x
 
@@ -1577,10 +1818,10 @@ def _render_demand(
     do_x = inner_left + do_w / 2 + 2
     mix_x = do_x + do_w / 2 + 26 + NODE_D / 2
 
-    svg.box(di_x, bottom_y, di, h=46)
+    svg.box(di_x, bottom_y, di, h=30)
     svg.node(split_x, bottom_y, splitter)
     svg.node(mix_x, bottom_y, mixer)
-    svg.box(do_x, bottom_y, do, h=46)
+    svg.box(do_x, bottom_y, do, h=30)
 
     svg.pipe(di_x - di_w / 2, bottom_y, split_x + NODE_D / 2, bottom_y)
     svg.pipe(mix_x - NODE_D / 2, bottom_y, do_x + do_w / 2, bottom_y)
@@ -1603,25 +1844,16 @@ def _render_demand(
         # terminal nearest the splitter.
         items = list(reversed(branch))
         if items:
-            w = COMP_W
-            count = len(items)
-            chain_w = count * w + (count - 1) * H_GAP
-            cstart = branch_left + (branch_span - chain_w) / 2 + w / 2
-            cs = []
-            for i in range(count):
-                cs.append(cstart + i * (w + H_GAP))
+            xs = _layout_centers(items, branch_left, branch_span)
             # splitter (right) -> rightmost item -> ... -> leftmost item -> mixer (left)
             svg.pipe(split_x, bottom_y, split_x, by)
-            svg.pipe(split_x, by, cs[-1] + w / 2, by)
-            for i in range(count - 1):
-                svg.pipe(cs[i + 1] - w / 2, by, cs[i] + w / 2, by)
-            svg.pipe(cs[0] - w / 2, by, mix_x, by)
+            svg.pipe(split_x, by, xs[-1][1] + xs[-1][2] / 2, by)
+            for (_ca, ax, wa), (_cb, bx, wb) in zip(xs, xs[1:]):
+                svg.pipe(bx - wb / 2, by, ax + wa / 2, by)
+            svg.pipe(xs[0][1] - xs[0][2] / 2, by, mix_x, by)
             svg.pipe(mix_x, by, mix_x, bottom_y)
-            for comp, cx in zip(items, cs):
-                if comp.category == "node":
-                    svg.node(cx, by, comp)
-                else:
-                    svg.box(cx, by, comp)
+            for comp, cx, _w in xs:
+                _place_item(svg, comp, cx, by)
 
 
 # --------------------------------------------------------------------------- #
@@ -1648,6 +1880,13 @@ _CSS = """
 .osm-loop .band-hole {{ fill: #dfe3e8; stroke: none; }}
 .osm-loop .divider {{ stroke: #8b93a0; stroke-width: 1; stroke-dasharray: 5 4; }}
 .osm-loop .band-label {{ fill: #5b6470; font-size: 11px; }}
+.osm-loop .sizing-pill {{ fill: #ffffff; stroke: #c2a35a; stroke-width: 1.2;
+  stroke-dasharray: 4 3; }}
+.osm-loop .sizing-pill-text {{ fill: #9a6a12; font-size: 11px; font-weight: 600; }}
+.osm-loop .sizing-hit {{ cursor: pointer; }}
+.osm-loop .sizing-hit:hover .sizing-pill {{ stroke: #d97706; stroke-width: 1.8;
+  fill: #fffbeb; }}
+.osm-loop .sizing-hit.selected .sizing-pill {{ stroke: #d97706; stroke-width: 2.2; }}
 .osm-loop .pipe {{ stroke: #3f4753; stroke-width: 2.4; stroke-linecap: round; }}
 .osm-loop .flow-arrow {{ fill: #3f4753; stroke: none; }}
 .osm-loop .ctrl-link {{ stroke: #d97706; stroke-width: 1.6; stroke-dasharray: 4 3; }}
@@ -1660,6 +1899,8 @@ _CSS = """
 .osm-loop .group-title {{ fill: #6d28d9; font-size: 10.5px; font-weight: 600; }}
 .osm-loop .t-type {{ font-size: 10.5px; font-weight: 600; fill: #1f2933; }}
 .osm-loop .t-name {{ font-size: 9.5px; fill: #5b6470; }}
+.osm-loop .t-node {{ font-size: 9px; fill: #3f4753; font-weight: 500; }}
+.osm-loop .t-oa-label {{ font-size: 9.5px; fill: #0e7490; font-weight: 600; }}
 .osm-loop .comp {{ cursor: pointer; }}
 .osm-loop .comp .box, .osm-loop .comp .node-hit {{ transition: filter .1s; }}
 .osm-loop .comp:hover .box {{ stroke: #2563eb; stroke-width: 1.8; }}

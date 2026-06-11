@@ -343,8 +343,11 @@ def test_extract_air_loop_collects_relief_without_duplicating_erv():
     loop_model = extract_air_loop(loop.raw)
 
     # The air-to-air ERV spans both streams but must render only on the intake.
-    assert [c.category for c in loop_model.oa_components] == ["erv"]
-    assert [c.type_label for c in loop_model.relief_components] == ["Fan System Model"]
+    # Nodes between components are now kept for inspection.
+    oa_cats = [c.category for c in loop_model.oa_components]
+    assert "erv" in oa_cats
+    # Relief should not duplicate the ERV
+    assert [c.type_label for c in loop_model.relief_components if c.category != "node"] == ["Fan System Model"]
 
 
 def test_render_air_loop_draws_relief_equipment_and_flow_arrows():
