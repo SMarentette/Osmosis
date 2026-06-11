@@ -292,6 +292,24 @@ class Model(OsmObject):
         raw_components = self._os_obj.getZoneHVACComponents()
         return [wrap(component) for component in raw_components]
 
+    def show(self) -> None:
+        """Render a "model at a glance" dashboard in a Jupyter notebook.
+
+        Summarizes the whole model: headline KPIs (floor area, zone/space/loop
+        counts), a floor-area-by-space-type donut, a zone-equipment bar chart,
+        and compact cards for the plant loops, air loops, and building
+        envelope.
+        """
+        from .dashboard import render_model
+
+        dashboard = render_model(self._os_obj)
+        try:
+            from IPython.display import HTML, display
+
+            display(HTML(dashboard._repr_html_()))
+        except ImportError:
+            print(dashboard._repr_html_())
+
     @property
     def zone_hvac_equipment_lists(self) -> list[OsmObject]:
         """Get all zone HVAC equipment lists in the model."""

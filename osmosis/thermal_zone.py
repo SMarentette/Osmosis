@@ -1,6 +1,11 @@
 """Wrapper for openstudio.model.ThermalZone"""
 from .base import OsmObject
-from .registry import register_custom_wrapper, wrap, wrap_collection
+from .registry import (
+    register_custom_wrapper,
+    register_snake_alias,
+    wrap,
+    wrap_collection,
+)
 
 
 @register_custom_wrapper('ThermalZone')
@@ -70,6 +75,30 @@ class ThermalZone(OsmObject):
         """Add a space to this zone"""
         space.thermal_zone = self
 
+    def show(self, width="100%") -> None:
+        """Render this thermal zone in a Jupyter notebook.
+
+        Draws an interactive, OpenStudio-style SVG with the zone at the bottom
+        and every piece of conditioning equipment stacked above it. Each
+        equipment card lists all of its components (fans, coils, heat
+        exchangers, terminals). The thermostat heating and cooling setpoint
+        schedules are always shown — an unset one is flagged in red — along
+        with the humidistat schedules when one is present. Plant loops feeding
+        a water coil and the air loop feeding a terminal connect with dashed
+        links; equipment that draws its own outdoor air is marked as a "Zone
+        Loop". Hover a component for a tooltip and click it to pin its IDD
+        fields.
+        """
+        from .zone_diagram import render_thermal_zone
+
+        diagram = render_thermal_zone(self._os_obj, width=width)
+        try:
+            from IPython.display import HTML, display
+
+            display(HTML(diagram._repr_html_()))
+        except ImportError:
+            print(diagram)
+
     def set_sizing_supply_air_temperatures(
         self,
         cooling: float,
@@ -132,3 +161,7 @@ class ThermalZone(OsmObject):
             heating_maximum_air_flow_fraction
         )
         return sizing_zone
+
+
+# Let ``model.zone`` reach the ThermalZone manager (model.zone.create(...)).
+register_snake_alias("zone", "ThermalZone")
