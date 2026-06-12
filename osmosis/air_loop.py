@@ -516,18 +516,14 @@ class AirLoopHVAC(OsmObject):
             return
 
         from .loop_diagram import render_air_loop
+        from ._bridge import display_diagram
 
         diagram = render_air_loop(
             self._os_obj,
             minimize_demand=minimize_demand,
             width=width,
         )
-        try:
-            from IPython.display import HTML, display
-
-            display(HTML(diagram._repr_html_()))
-        except ImportError:
-            print(self._build_mermaid(show_names=show_names))
+        display_diagram(diagram._repr_html_())
 
     def _show_mermaid(
         self,

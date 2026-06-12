@@ -13,11 +13,14 @@ panel listing every IDD field for that object.
 
 from __future__ import annotations
 
+import builtins
 import html
 import json
 import re
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from typing import Any
 
 from .mermaid import (
     _cast,
@@ -29,6 +32,110 @@ from .mermaid import (
     _optional_get,
     _type_label,
 )
+
+
+# --------------------------------------------------------------------------- #
+# Edit store — keeps raw SDK objects alive for in-panel editing
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class _EditEntry:
+    """One editable field, registered so JS panel edits reach the SDK object.
+
+    ``diagram_id``/``idd_type``/``field_name`` let an edit in one diagram be
+    *broadcast* to the matching field of every same-typed component in the
+    other selected diagrams of a gallery (see ``_osmosis_apply_edit_broadcast``).
+    """
+
+    raw: Any
+    idx: int
+    diagram_id: str | None
+    idd_type: str
+    field_name: str
+
+
+# Maps a short UUID (field_id) -> _EditEntry. Populated by
+# _component_fields_editable; consumed by the apply functions below.
+_EDIT_STORE: dict[str, _EditEntry] = {}
+
+# Diagram id in effect while a diagram is being extracted, so every field
+# registered during that extraction is tagged with its owning diagram. Set via
+# ``_diagram_context``; ``None`` for a standalone (non-gallery) diagram.
+_CURRENT_DIAGRAM_ID: str | None = None
+
+
+@contextmanager
+def _diagram_context(diagram_id: str | None):
+    """Tag every field registered during extraction with *diagram_id*."""
+    global _CURRENT_DIAGRAM_ID
+    prev = _CURRENT_DIAGRAM_ID
+    _CURRENT_DIAGRAM_ID = diagram_id
+    try:
+        yield
+    finally:
+        _CURRENT_DIAGRAM_ID = prev
+
+
+def _set_entry(entry: _EditEntry, value: str) -> bool:
+    try:
+        return bool(entry.raw.setString(entry.idx, value))
+    except Exception:
+        return False
+
+
+def _osmosis_apply_edit(field_id: str, value: str) -> bool:
+    """Apply a single field edit from the diagram panel to the live model.
+
+    Called by JS via ``Jupyter.notebook.kernel.execute()``; registered in
+    ``builtins`` so it is reachable without an import statement in that call.
+    Returns True when the SDK accepted the new value.
+    """
+    entry = _EDIT_STORE.get(field_id)
+    if entry is None:
+        return False
+    return _set_entry(entry, value)
+
+
+def _osmosis_apply_edit_broadcast(
+    field_id: str, value: str, diagram_ids_json: str = "",
+) -> int:
+    """Apply an edit to its field and broadcast it across selected diagrams.
+
+    The edited field is written, then the same value is written to every field
+    that shares the source's IDD object type *and* field name in any *other*
+    diagram whose id is in ``diagram_ids_json`` (a JSON array of diagram ids).
+    Same-type siblings within the source's own diagram are left untouched, so
+    only the field the user actually edited changes there. Returns the number
+    of fields written (including the source).
+    """
+    entry = _EDIT_STORE.get(field_id)
+    if entry is None:
+        return 0
+
+    count = 1 if _set_entry(entry, value) else 0
+
+    try:
+        selected = set(json.loads(diagram_ids_json)) if diagram_ids_json else set()
+    except (ValueError, TypeError):
+        selected = set()
+
+    for other_id, other in _EDIT_STORE.items():
+        if other_id == field_id:
+            continue
+        if other.diagram_id is None or other.diagram_id not in selected:
+            continue
+        if other.diagram_id == entry.diagram_id:
+            continue  # don't touch same-type siblings in the source diagram
+        if other.idd_type == entry.idd_type and other.field_name == entry.field_name:
+            if _set_entry(other, value):
+                count += 1
+    return count
+
+
+# Register globally so JS-generated kernel.execute() calls need no import.
+builtins._osmosis_apply_edit = _osmosis_apply_edit  # type: ignore[attr-defined]
+builtins._osmosis_apply_edit_broadcast = _osmosis_apply_edit_broadcast  # type: ignore[attr-defined]
 
 
 # --------------------------------------------------------------------------- #
@@ -84,6 +191,56 @@ def _component_fields(raw) -> list[tuple[str, str]]:
         if value:
             fields.append((name.strip(), value))
     return fields
+
+
+def _component_fields_editable(
+    raw,
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Like ``_component_fields`` but also registers each field in ``_EDIT_STORE``.
+
+    Returns ``(fields, field_ids)`` where ``field_ids[i]`` is the key that
+    ``_osmosis_apply_edit`` uses to look up the raw object + field index for
+    ``fields[i]``.  Read-only computed fields (from ``_sizing_fields`` etc.)
+    don't go through this path and stay unregistered.
+    """
+    fields: list[tuple[str, str]] = []
+    field_ids: list[str] = []
+    try:
+        idd = raw.iddObject()
+        num = raw.numFields()
+    except (AttributeError, Exception):
+        return fields, field_ids
+
+    idd_type = _idd_type(raw)
+    for i in range(num):
+        try:
+            opt = idd.getField(i)
+            name = opt.get().name() if opt.is_initialized() else ""
+        except (AttributeError, Exception):
+            name = ""
+        if not name:
+            continue
+        key = name.strip().lower()
+        if key in _SKIP_FIELDS or key.endswith("node name"):
+            continue
+        try:
+            raw_val = raw.getString(i)
+            value = raw_val.get() if raw_val.is_initialized() else ""
+        except (AttributeError, Exception):
+            value = ""
+        value = _pretty_value(value)
+        if value:
+            fid = "f" + uuid.uuid4().hex[:10]
+            _EDIT_STORE[fid] = _EditEntry(
+                raw=raw,
+                idx=i,
+                diagram_id=_CURRENT_DIAGRAM_ID,
+                idd_type=idd_type,
+                field_name=name.strip(),
+            )
+            fields.append((name.strip(), value))
+            field_ids.append(fid)
+    return fields, field_ids
 
 
 # Category drives the icon glyph and accent color. Order matters: the first
@@ -168,17 +325,21 @@ class CompInfo:
     idd: str
     category: str
     fields: list[tuple[str, str]] = field(default_factory=list)
+    # Parallel to fields: UUID keys into _EDIT_STORE. Empty string = read-only.
+    field_ids: list[str] = field(default_factory=list)
     children: list["CompInfo"] = field(default_factory=list)  # unitary parts
 
     @classmethod
     def from_raw(cls, raw, *, category: str | None = None) -> "CompInfo":
+        fields, field_ids = _component_fields_editable(raw)
         return cls(
             cid="c" + uuid.uuid4().hex[:10],
             name=raw.nameString().strip(),
             type_label=_type_label(raw),
             idd=_idd_type(raw),
             category=category or _category(raw),
-            fields=_component_fields(raw),
+            fields=fields,
+            field_ids=field_ids,
         )
 
     @classmethod
@@ -276,6 +437,7 @@ class LoopModel:
     sizing_title: str = ""
     sizing_idd: str = ""
     sizing_fields: list[tuple[str, str]] = field(default_factory=list)
+    sizing_field_ids: list[str] = field(default_factory=list)
 
 
 def _supply_items(raw, *, include_oa: bool) -> tuple[list[CompInfo], list[CompInfo], list[CompInfo], bool, CompInfo | None, CompInfo | None]:
@@ -374,14 +536,17 @@ def _supply_items(raw, *, include_oa: bool) -> tuple[list[CompInfo], list[CompIn
     return supply, oa_components, relief_components, has_oa, oa_node, relief_node
 
 
-def _sizing_fields(obj) -> list[tuple[str, str]]:
-    """IDD fields of a sizing object, returned safely (empty on any failure)."""
+def _sizing_fields(obj) -> tuple[list[tuple[str, str]], list[str]]:
+    """IDD fields (and edit-store IDs) of a sizing object, safely.
+
+    Returns ``(fields, field_ids)``; both lists are empty on any failure.
+    """
     if obj is None:
-        return []
+        return [], []
     try:
-        return _component_fields(obj)
+        return _component_fields_editable(obj)
     except (AttributeError, Exception):
-        return []
+        return [], []
 
 
 def extract_air_loop(raw, *, minimize_demand: bool = False) -> LoopModel:
@@ -456,7 +621,8 @@ def extract_air_loop(raw, *, minimize_demand: bool = False) -> LoopModel:
         relief_node=relief_node,
         sizing_title="System Sizing",
         sizing_idd=_idd_type(sizing) if sizing is not None else "",
-        sizing_fields=_sizing_fields(sizing),
+        sizing_fields=(_sf := _sizing_fields(sizing))[0],
+        sizing_field_ids=_sf[1],
     )
 
 
@@ -595,7 +761,8 @@ def extract_doas(raw) -> LoopModel:
         demand_outlet="Return from Loops",
         sizing_title="Outdoor Air Controller",
         sizing_idd=_idd_type(controller) if controller is not None else "",
-        sizing_fields=_sizing_fields(controller),
+        sizing_fields=(_sf2 := _sizing_fields(controller))[0],
+        sizing_field_ids=_sf2[1],
     )
 
 
@@ -755,7 +922,8 @@ def extract_plant_loop(raw) -> LoopModel:
         supply_post=supply_post,
         sizing_title="Plant Sizing",
         sizing_idd=_idd_type(sizing) if sizing is not None else "",
-        sizing_fields=_sizing_fields(sizing),
+        sizing_fields=(_sf3 := _sizing_fields(sizing))[0],
+        sizing_field_ids=_sf3[1],
     )
 
 
@@ -1210,6 +1378,7 @@ class _Svg:
             "category": comp.category,
             "accent": _ACCENT.get(comp.category, "#475569"),
             "fields": comp.fields,
+            "field_ids": comp.field_ids,
         }
 
 
@@ -1470,6 +1639,7 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
                 idd=model.sizing_idd,
                 category="manager",
                 fields=model.sizing_fields,
+                field_ids=model.sizing_field_ids,
             )
             svg._register(sizing)
             pill_w, pill_h = 168.0, 30.0
@@ -2075,6 +2245,16 @@ _CSS = """
 .osm-loop .panel td.k {{ color: #5b6470; width: 48%; }}
 .osm-loop .panel td.v {{ color: #111827; font-weight: 500; }}
 .osm-loop .panel .empty {{ padding: 12px; color: #5b6470; }}
+.osm-loop .panel td.v {{ position: relative; }}
+.osm-loop .panel .fed {{ width: 100%; border: 1px solid #d1d5db; border-radius: 3px;
+  padding: 2px 6px; font: inherit; font-size: 11.5px; color: #111827;
+  background: #fff; box-sizing: border-box; }}
+.osm-loop .panel .fed:focus {{ border-color: #2563eb; outline: none;
+  box-shadow: 0 0 0 2px rgba(37,99,235,.15); }}
+.osm-loop .panel .fed.fed-ok {{ border-color: #16a34a; background: #f0fdf4; }}
+.osm-loop .panel .fed.fed-err {{ border-color: #dc2626; background: #fef2f2; }}
+.osm-loop .panel .edit-hint {{ font-size: 10px; color: #94a3b8;
+  padding: 2px 10px 8px; font-style: italic; }}
 """
 
 _JS = r"""
@@ -2099,14 +2279,19 @@ _JS = r"""
     applyZoom();
   }};
 
-  function fieldsTable(fields, limit) {{
+  function fieldsTable(fields, fieldIds, limit, editable) {{
     if (!fields.length) return '';
     var rows = fields;
+    var ids = fieldIds || [];
     var more = 0;
     if (limit && fields.length > limit) {{ rows = fields.slice(0, limit); more = fields.length - limit; }}
     var html = '<table>';
-    rows.forEach(function(f) {{
-      html += '<tr><td class="k">' + esc(f[0]) + '</td><td class="v">' + esc(f[1]) + '</td></tr>';
+    rows.forEach(function(f, i) {{
+      var fid = ids[i];
+      var valCell = (editable && fid)
+        ? '<input class="fed" data-fid="' + esc(fid) + '" value="' + esc(f[1]) + '" title="Press Enter or Tab to apply">'
+        : esc(f[1]);
+      html += '<tr><td class="k">' + esc(f[0]) + '</td><td class="v">' + valCell + '</td></tr>';
     }});
     html += '</table>';
     if (more) html += '<div class="more">+' + more + ' more field' + (more>1?'s':'') + ' — click to view</div>';
@@ -2114,10 +2299,68 @@ _JS = r"""
   }}
   function esc(s) {{ var d = document.createElement('div'); d.textContent = s; return d.innerHTML; }}
 
+  function pyStr(s) {{
+    return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
+  }}
+  // Deliver a JSON payload to the kernel. Primary path: the hidden ipywidgets
+  // "osm-edit-bridge" Text input — set its value and dispatch 'input' so
+  // ipywidgets syncs it to the kernel (works in VS Code, Lab, Notebook).
+  // Fallback: the classic Jupyter kernel.execute API.
+  function sendToKernel(payload) {{
+    var input = document.querySelector('.osm-edit-bridge input');
+    if (input) {{
+      var setter = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype, 'value').set;
+      setter.call(input, JSON.stringify(payload));
+      input.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+      return true;
+    }}
+    try {{
+      if (window.Jupyter && Jupyter.notebook && Jupyter.notebook.kernel) {{
+        var code = (payload.selected !== undefined)
+          ? '_osmosis_apply_edit_broadcast("' + payload.fid + '", "'
+              + pyStr(payload.value) + '", "'
+              + pyStr(JSON.stringify(payload.selected)) + '")'
+          : '_osmosis_apply_edit("' + payload.fid + '", "'
+              + pyStr(payload.value) + '")';
+        Jupyter.notebook.kernel.execute(code, null, {{silent: true}});
+        return true;
+      }}
+    }} catch(e) {{}}
+    return false;
+  }}
+  function applyEdit(fid, value, inp) {{
+    // Inside a gallery, broadcast the edit to every other selected diagram of
+    // the same component type + field; standalone, apply to this field only.
+    var gallery = root.closest ? root.closest('.osm-gallery') : null;
+    var payload = {{ fid: fid, value: value,
+      nonce: Date.now() + '-' + Math.random() }};
+    var broadcast = 0;
+    if (gallery) {{
+      var ids = [];
+      gallery.querySelectorAll('.osm-gal-item.selected').forEach(function(it) {{
+        var did = it.getAttribute('data-diagram-id');
+        if (did) ids.push(did);
+      }});
+      payload.selected = ids;
+      broadcast = ids.length;
+    }}
+    var sent = sendToKernel(payload);
+    if (inp) {{
+      inp.classList.toggle('fed-ok', sent);
+      inp.classList.toggle('fed-err', !sent);
+      if (sent && broadcast > 1) {{
+        inp.setAttribute('title', 'Applied to ' + broadcast + ' selected diagrams');
+      }}
+      setTimeout(function() {{ inp.classList.remove('fed-ok', 'fed-err'); }}, 1600);
+    }}
+  }}
+
   function showTooltip(info, evt) {{
     var html = '<div class="tt-type">' + esc(info.type) + '</div>';
     if (info.name) html += '<div class="tt-name">' + esc(info.name) + '</div>';
-    html += fieldsTable(info.fields, 6);
+    html += fieldsTable(info.fields, [], 6, false);
     if (!info.fields.length && !info.name) html += '<div class="more">No editable fields</div>';
     tooltip.innerHTML = html;
     tooltip.classList.add('show');
@@ -2140,11 +2383,25 @@ _JS = r"""
     html += '<span class="pt">' + esc(info.type) + '</span>';
     if (info.name) html += '<span class="pn">' + esc(info.name) + '</span>';
     html += '<button class="px" title="Close">×</button></div>';
-    if (info.fields.length) html += fieldsTable(info.fields, 0);
-    else html += '<div class="empty">No editable fields for this object.</div>';
+    var fids = info.field_ids || [];
+    var hasEditable = fids.some(function(id) {{ return !!id; }});
+    if (info.fields.length) {{
+      html += fieldsTable(info.fields, fids, 0, true);
+      if (hasEditable) html += '<div class="edit-hint">Press Enter or Tab after editing a value to write it to the model.</div>';
+    }} else {{
+      html += '<div class="empty">No editable fields for this object.</div>';
+    }}
     panel.innerHTML = html;
     panel.classList.add('show');
     panel.querySelector('.px').onclick = function() {{ closePanel(); }};
+    panel.querySelectorAll('.fed').forEach(function(inp) {{
+      inp.addEventListener('keydown', function(e) {{
+        if (e.key === 'Enter') {{ e.preventDefault(); inp.blur(); }}
+      }});
+      inp.addEventListener('change', function() {{
+        applyEdit(inp.getAttribute('data-fid'), inp.value, inp);
+      }});
+    }});
   }}
   function closePanel() {{
     panel.classList.remove('show');
@@ -2174,9 +2431,15 @@ _JS = r"""
 class LoopDiagram:
     """IPython-displayable interactive SVG loop diagram."""
 
-    def __init__(self, model: LoopModel, width: int | str = "100%"):
+    def __init__(
+        self,
+        model: LoopModel,
+        width: int | str = "100%",
+        diagram_id: str | None = None,
+    ):
         self.model = model
         self.width = width
+        self.diagram_id = diagram_id
         self._svg, self._info, self._w, self._h = _render_loop_svg(model)
 
     def __str__(self) -> str:
@@ -2192,8 +2455,9 @@ class LoopDiagram:
         css = _CSS.format(wid=wid)
         js = _JS.format(wid=wid)
         width_css = f"{self.width}px" if isinstance(self.width, int) else self.width
+        did_attr = f' data-diagram-id="{_esc(self.diagram_id)}"' if self.diagram_id else ""
         return f"""
-<div id="{wid}" class="osm-loop" style="max-width:{_esc(width_css)};">
+<div id="{wid}" class="osm-loop" style="max-width:{_esc(width_css)};"{did_attr}>
   <style>{css}</style>
   <div class="toolbar">
     <span class="title">{_esc(self.model.title)}</span>
@@ -2212,13 +2476,21 @@ class LoopDiagram:
 """
 
 
-def render_air_loop(raw, *, minimize_demand: bool = False, width="100%") -> LoopDiagram:
-    return LoopDiagram(extract_air_loop(raw, minimize_demand=minimize_demand), width=width)
+def render_air_loop(
+    raw, *, minimize_demand: bool = False, width="100%", diagram_id: str | None = None,
+) -> LoopDiagram:
+    with _diagram_context(diagram_id):
+        model = extract_air_loop(raw, minimize_demand=minimize_demand)
+    return LoopDiagram(model, width=width, diagram_id=diagram_id)
 
 
-def render_plant_loop(raw, *, width="100%") -> LoopDiagram:
-    return LoopDiagram(extract_plant_loop(raw), width=width)
+def render_plant_loop(raw, *, width="100%", diagram_id: str | None = None) -> LoopDiagram:
+    with _diagram_context(diagram_id):
+        model = extract_plant_loop(raw)
+    return LoopDiagram(model, width=width, diagram_id=diagram_id)
 
 
-def render_doas(raw, *, width="100%") -> LoopDiagram:
-    return LoopDiagram(extract_doas(raw), width=width)
+def render_doas(raw, *, width="100%", diagram_id: str | None = None) -> LoopDiagram:
+    with _diagram_context(diagram_id):
+        model = extract_doas(raw)
+    return LoopDiagram(model, width=width, diagram_id=diagram_id)

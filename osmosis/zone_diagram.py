@@ -44,6 +44,8 @@ from .loop_diagram import (
     _category,
     _chip_w,
     _component_fields,
+    _component_fields_editable,
+    _diagram_context,
     _ellipsize,
     _esc,
     _oa_flow_arrow,
@@ -317,7 +319,8 @@ def _schedule_info(label: str, sched_raw, kind: str) -> SchedInfo:
         type_label=label,
         idd=_idd_type(sched_raw),
         category=_SCHED_CATEGORY.get(kind, "manager"),
-        fields=_component_fields(sched_raw),
+        fields=(_sf := _component_fields_editable(sched_raw))[0],
+        field_ids=_sf[1],
     )
     return SchedInfo(comp, missing=False)
 
@@ -353,13 +356,13 @@ def extract_thermal_zone(raw) -> ZoneModel:
 
     # Clicking the zone surfaces its own fields followed by its Sizing:Zone
     # (ZoneSizing) parameters.
-    zone_fields = _component_fields(raw)
+    zone_fields, zone_field_ids = _component_fields_editable(raw)
     sizing_getter = getattr(raw, "sizingZone", None)
     if sizing_getter is not None:
         try:
-            zone_fields += [
-                (f"Sizing: {k}", v) for k, v in _component_fields(sizing_getter())
-            ]
+            sz_fields, sz_ids = _component_fields_editable(sizing_getter())
+            zone_fields += [(f"Sizing: {k}", v) for k, v in sz_fields]
+            zone_field_ids += sz_ids
         except (AttributeError, Exception):
             pass
 
@@ -370,6 +373,7 @@ def extract_thermal_zone(raw) -> ZoneModel:
         idd=_idd_type(raw),
         category="zone",
         fields=zone_fields,
+        field_ids=zone_field_ids,
     )
 
     return ZoneModel(
@@ -791,9 +795,15 @@ def _zone_icon() -> str:
 class ZoneDiagram:
     """IPython-displayable interactive SVG diagram of a ThermalZone."""
 
-    def __init__(self, model: ZoneModel, width: int | str = "100%"):
+    def __init__(
+        self,
+        model: ZoneModel,
+        width: int | str = "100%",
+        diagram_id: str | None = None,
+    ):
         self.model = model
         self.width = width
+        self.diagram_id = diagram_id
         self._svg, self._info, self._w, self._h = _render_zone_svg(model)
 
     def __str__(self) -> str:
@@ -808,8 +818,9 @@ class ZoneDiagram:
         css = _CSS.format(wid=wid)
         js = _JS.format(wid=wid)
         width_css = f"{self.width}px" if isinstance(self.width, int) else self.width
+        did_attr = f' data-diagram-id="{_esc(self.diagram_id)}"' if self.diagram_id else ""
         return f"""
-<div id="{wid}" class="osm-loop" style="max-width:{_esc(width_css)};">
+<div id="{wid}" class="osm-loop" style="max-width:{_esc(width_css)};"{did_attr}>
   <style>{css}</style>
   <div class="toolbar">
     <span class="title">{_esc(self.model.title)}</span>
@@ -828,5 +839,9 @@ class ZoneDiagram:
 """
 
 
-def render_thermal_zone(raw, *, width: int | str = "100%") -> ZoneDiagram:
-    return ZoneDiagram(extract_thermal_zone(raw), width=width)
+def render_thermal_zone(
+    raw, *, width: int | str = "100%", diagram_id: str | None = None,
+) -> ZoneDiagram:
+    with _diagram_context(diagram_id):
+        model = extract_thermal_zone(raw)
+    return ZoneDiagram(model, width=width, diagram_id=diagram_id)

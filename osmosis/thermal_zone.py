@@ -90,14 +90,10 @@ class ThermalZone(OsmObject):
         fields.
         """
         from .zone_diagram import render_thermal_zone
+        from ._bridge import display_diagram
 
         diagram = render_thermal_zone(self._os_obj, width=width)
-        try:
-            from IPython.display import HTML, display
-
-            display(HTML(diagram._repr_html_()))
-        except ImportError:
-            print(diagram)
+        display_diagram(diagram._repr_html_())
 
     def set_sizing_supply_air_temperatures(
         self,

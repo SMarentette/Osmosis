@@ -150,14 +150,10 @@ class PlantLoop(OsmObject):
             return
 
         from .loop_diagram import render_plant_loop
+        from ._bridge import display_diagram
 
         diagram = render_plant_loop(self._os_obj, width=width)
-        try:
-            from IPython.display import HTML, display
-
-            display(HTML(diagram._repr_html_()))
-        except ImportError:
-            print(self._build_mermaid(show_names=show_names))
+        display_diagram(diagram._repr_html_())
 
 
 def _component_label(raw) -> str:

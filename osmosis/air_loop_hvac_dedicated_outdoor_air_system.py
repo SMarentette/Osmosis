@@ -319,14 +319,10 @@ class AirLoopHVACDedicatedOutdoorAirSystem(OsmObject):
         a panel listing every IDD field.
         """
         from .loop_diagram import render_doas
+        from ._bridge import display_diagram
 
         diagram = render_doas(self._os_obj, width=width)
-        try:
-            from IPython.display import HTML, display
-
-            display(HTML(diagram._repr_html_()))
-        except ImportError:
-            print(diagram)
+        display_diagram(diagram._repr_html_())
 
 
 register_snake_alias("doas", "AirLoopHVACDedicatedOutdoorAirSystem")

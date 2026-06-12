@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import openstudio
@@ -20,6 +21,7 @@ from .electric_equipment import ElectricEquipment
 
 if TYPE_CHECKING:
     from .plant_loop import PlantLoop
+    from ._diagram_gallery import DiagramCollection
 
 
 class Model(OsmObject):
@@ -29,10 +31,10 @@ class Model(OsmObject):
         return cls(openstudio.model.Model())
 
     @classmethod
-    def load(cls, path: str) -> "Model":
+    def load(cls, path: str | Path) -> "Model":
         """Load model from an OSM file"""
         translator = openstudio.osversion.VersionTranslator()
-        os_model = translator.loadModel(openstudio.toPath(path))
+        os_model = translator.loadModel(openstudio.toPath(str(path)))
         if os_model.is_initialized():
             return cls(os_model.get())
         raise ValueError(f"Could not load model from {path}")
@@ -55,11 +57,11 @@ class Model(OsmObject):
     def name(self, value: str) -> None:
         self._os_obj.getBuilding().setName(value)
 
-    def save(self, path: str, overwrite: bool = False):
+    def save(self, path: str | Path, overwrite: bool = False):
         """Save model to an OSM file."""
-        return self._os_obj.save(openstudio.toPath(path), overwrite)
+        return self._os_obj.save(openstudio.toPath(str(path)), overwrite)
 
-    def save_as(self, path: str):
+    def save_as(self, path: str | Path):
         """Save model to an OSM file without overwriting existing files.
 
         Args:
@@ -197,14 +199,54 @@ class Model(OsmObject):
         return self.air_loop_hvac
         
     @property
-    def air_loops(self) -> list[OsmObject]:
-        """Get all air loops in the model."""
-        return [wrap(air_loop) for air_loop in self._os_obj.getAirLoopHVACs()]
+    def air_loops(self) -> "DiagramCollection":
+        """All air loops, as a gallery-aware collection (``.show()``)."""
+        from ._diagram_gallery import DiagramCollection
+
+        col = DiagramCollection(
+            wrap(air_loop) for air_loop in self._os_obj.getAirLoopHVACs()
+        )
+        col._gallery_title = "Air Loops"
+        return col
 
     @property
-    def plant_loops(self) -> list[OsmObject]:
-        """Get all plant loops in the model."""
-        return [wrap(plant_loop) for plant_loop in self._os_obj.getPlantLoops()]
+    def plant_loops(self) -> "DiagramCollection":
+        """All plant loops, as a gallery-aware collection (``.show()``)."""
+        from ._diagram_gallery import DiagramCollection
+
+        col = DiagramCollection(
+            wrap(plant_loop) for plant_loop in self._os_obj.getPlantLoops()
+        )
+        col._gallery_title = "Plant Loops"
+        return col
+
+    @property
+    def plants(self) -> "DiagramCollection":
+        """Alias for :attr:`plant_loops`."""
+        return self.plant_loops
+
+    @property
+    def thermal_zones(self) -> "DiagramCollection":
+        """All thermal zones, as a gallery-aware collection (``.show()``)."""
+        from ._diagram_gallery import DiagramCollection
+
+        col = DiagramCollection(
+            wrap(zone) for zone in self._os_obj.getThermalZones()
+        )
+        col._gallery_title = "Thermal Zones"
+        return col
+
+    @property
+    def air_loop_hvac_dedicated_outdoor_air_systems(self) -> "DiagramCollection":
+        """All DOAS units, as a gallery-aware collection (``.show()``)."""
+        from ._diagram_gallery import DiagramCollection
+
+        col = DiagramCollection(
+            wrap(doas)
+            for doas in self._os_obj.getAirLoopHVACDedicatedOutdoorAirSystems()
+        )
+        col._gallery_title = "Dedicated Outdoor Air Systems"
+        return col
 
     def get_plant_loop_by_name(self, name: str) -> PlantLoop | None:
         """Return the first plant loop with an exact name match."""
@@ -328,19 +370,22 @@ class Model(OsmObject):
         except ImportError:
             print(dashboard._repr_html_())
 
-    def floor_plan(self) -> None:
+    def floor_plan(self, theme: str = "dark") -> None:
         """Render an interactive 2D floor plan in a Jupyter notebook.
 
         Draws the building's spaces as a top-down plan, one level at a time
-        (level buttons across the top). Spaces are colored by space type;
-        pan/zoom with the mouse, search by name, click a space to inspect its
-        type, zone, level, and floor area, and toggle space types via the
-        legend.
+        (level buttons across the top). A searchable space list runs down the
+        left and a properties/legend panel down the right; pan/zoom with the
+        mouse, recolor via "Color by", and click a space (in the list or the
+        plan) to highlight and inspect it.
+
+        Args:
+            theme: "dark" (default) or "light".
         """
         from .floor_plan import render_floor_plan
 
         title = (self.name or "Model") + " — Floor Plan"
-        plan = render_floor_plan(self._os_obj, title=title)
+        plan = render_floor_plan(self._os_obj, title=title, theme=theme)
         try:
             from IPython.display import HTML, display
 
