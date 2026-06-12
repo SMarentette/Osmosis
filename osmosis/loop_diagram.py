@@ -122,6 +122,10 @@ def _category(raw) -> str:
         return "manager"
     if "Pump" in idd:
         return "pump"
+    if "WaterHeater" in idd:
+        return "water_heater"
+    if "WaterUse" in idd:
+        return "water"
     if "Boiler" in idd:
         return "coil_heating"
     if "Chiller" in idd or "CoolingTower" in idd:
@@ -133,6 +137,7 @@ def _category(raw) -> str:
 _ACCENT = {
     "node": "#64748b",
     "boundary": "#475569",
+    "endpoint": "#475569",
     "oa": "#0e7490",
     "doas": "#0369a1",
     "airloop": "#1e40af",
@@ -147,6 +152,8 @@ _ACCENT = {
     "zone": "#16a34a",
     "manager": "#d97706",
     "pump": "#4f46e5",
+    "water": "#0891b2",
+    "water_heater": "#b45309",
     "equipment": "#475569",
 }
 
@@ -182,6 +189,20 @@ class CompInfo:
             type_label=label,
             idd="",
             category="boundary",
+            fields=[],
+        )
+
+    @classmethod
+    def endpoint(cls, label: str) -> "CompInfo":
+        """A loop endpoint (supply/demand inlet or outlet) — a real connection
+        node, drawn as a node dot with a sleek label floating above the pipe
+        (rather than a boxed pill)."""
+        return cls(
+            cid="e" + uuid.uuid4().hex[:10],
+            name="",
+            type_label=label,
+            idd="",
+            category="endpoint",
             fields=[],
         )
 
@@ -224,6 +245,11 @@ class LoopModel:
     demand_label: str = "Demand"
     demand_inlet: str = "Demand Inlet"
     demand_outlet: str = "Demand Outlet"
+    # When True the supply/demand inlet and outlet are real connection nodes,
+    # drawn as a node dot with a sleek label floating above the pipe. When False
+    # (the DOAS, whose "inlet"/"outlet" are descriptive boundaries, not nodes)
+    # they are drawn as labelled pills instead.
+    endpoint_nodes: bool = True
     # Plant-loop parallel supply branches. When ``supply_branches`` is set the
     # supply side is drawn as a splitter -> stacked branches -> mixer (with any
     # common equipment in ``supply_pre`` / ``supply_post``); otherwise the
@@ -560,6 +586,7 @@ def extract_doas(raw) -> LoopModel:
         relief_components=relief_components,
         relief_lane=True,
         show_supply_inlet=False,
+        endpoint_nodes=False,
         managers=managers,
         supply_inlet=inlet_label,
         supply_outlet=outlet_label,
@@ -742,13 +769,17 @@ def _icon(category: str) -> str:
         'stroke-linecap="round" stroke-linejoin="round">'
     e = "</g>"
     if category == "fan":
+        # An axial fan: a ring with four swept blades around a hub.
+        blade = "M0,0 Q 6.5,-1.4 8,-8 Q 1.8,-6.4 0,0 Z"
         return (
-            '<g stroke="none" fill="#ffffff">'
-            '<circle cx="0" cy="0" r="2.2"/>'
-            '<path d="M0,-2.4 C5,-8 9,-4 2,-0.6 Z"/>'
-            '<path d="M2.1,0.9 C8,3 5,8 0.8,2.1 Z"/>'
-            '<path d="M-2.1,-0.9 C-8,-3 -5,-8 -0.8,-2.1 Z"/>'
-            "</g>"
+            s + '<circle cx="0" cy="0" r="9.2"/>' + e
+            + '<g fill="#ffffff" stroke="none">'
+            + f'<path d="{blade}"/>'
+            + f'<g transform="rotate(90)"><path d="{blade}"/></g>'
+            + f'<g transform="rotate(180)"><path d="{blade}"/></g>'
+            + f'<g transform="rotate(270)"><path d="{blade}"/></g>'
+            + '<circle cx="0" cy="0" r="1.7"/>'
+            + "</g>"
         )
     if category in ("coil_cooling",):
         return (
@@ -812,9 +843,25 @@ def _icon(category: str) -> str:
             'M-9,0 L-5.5,1.4 V-1.4 Z M9,0 L5.5,1.4 V-1.4 Z"/></g>'
         )
     if category == "pump":
+        # A centrifugal pump: a circle with an impeller triangle pointing in the
+        # direction of flow.
         return (
-            s + '<circle cx="0" cy="0" r="7.5"/>'
-            '<path d="M0,0 L0,-7.5 M0,0 L6.5,3.8"/>' + e
+            s + '<circle cx="0" cy="0" r="8.5"/>' + e
+            + '<path d="M-2.6,-5 L6,0 L-2.6,5 Z" fill="#ffffff" stroke="none"/>'
+        )
+    if category == "water":
+        # Water use connections: a water droplet.
+        return (
+            '<path d="M0,-9 C5.2,-2.5 5.6,3.6 0,7.6 C-5.6,3.6 -5.2,-2.5 0,-9 Z" '
+            'fill="#ffffff" stroke="none"/>'
+        )
+    if category == "water_heater":
+        # A storage water heater: a tank with a flame at the base.
+        return (
+            s + '<rect x="-6" y="-8.5" width="12" height="17" rx="3"/>'
+            '<path d="M-6,-2.5 H6"/>' + e
+            + '<path d="M0,1 C2.2,3 1.2,5.4 0,6 C-1.2,5.4 -2.2,3 0,1 Z" '
+            'fill="#ffffff" stroke="none"/>'
         )
     if category == "unitary":
         return (
@@ -980,6 +1027,46 @@ class _Svg:
         )
         self.add("</g>")
 
+    def endpoint_label(
+        self, cx: float, cy: float, w: float, comp: CompInfo,
+    ) -> None:
+        """A loop endpoint (supply/demand inlet or outlet) drawn as a plain
+        label floating above the pipe.
+
+        These are boundary markers, not inspectable node objects, so they carry
+        no click target — the pipe runs straight through underneath, matching
+        the non-interactive OA-node label on the air loop.
+        """
+        # Keep the loop pipe continuous through the label's slot.
+        self.pipe(cx - w / 2, cy, cx + w / 2, cy)
+        label = comp.type_label
+        if label:
+            self.add(
+                f'<text x="{cx:.1f}" y="{cy - 13:.1f}" text-anchor="middle" '
+                f'class="t-endpoint">{_esc(label)}</text>'
+            )
+
+    def gauge(self, cx: float, cy: float, comp: CompInfo, accent: str) -> None:
+        """A setpoint dial mounted on a loop pipe, tied to *comp*.
+
+        Marks where a setpoint manager controls the loop. It shares its
+        component id with the manager's box, so hovering or clicking either one
+        surfaces the same details.
+        """
+        self.add(f'<g class="comp gauge" data-cid="{comp.cid}">')
+        self.add(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="13" class="gauge-bg"/>')
+        # A 180-degree dial arc across the top, with a needle and hub.
+        self.add(
+            f'<path d="M {cx - 8:.1f} {cy + 3:.1f} A 8 8 0 0 1 {cx + 8:.1f} '
+            f'{cy + 3:.1f}" class="gauge-arc" style="stroke:{accent}"/>'
+        )
+        self.add(
+            f'<path d="M {cx:.1f} {cy + 3:.1f} L {cx + 4.5:.1f} {cy - 5.5:.1f}" '
+            f'class="gauge-needle" style="stroke:{accent}"/>'
+        )
+        self.add(f'<circle cx="{cx:.1f}" cy="{cy + 3:.1f}" r="1.8" fill="{accent}"/>')
+        self.add("</g>")
+
     def oa_arrow(
         self, cx: float, cy: float, label: str, direction: str = "right",
     ) -> None:
@@ -1129,7 +1216,7 @@ class _Svg:
 def _item_width(comp: CompInfo, child_w: float) -> float:
     if comp.category == "node":
         return NODE_D
-    if comp.category == "boundary":
+    if comp.category in ("boundary", "endpoint"):
         return _chip_w(comp.type_label)
     if comp.children:
         n = len(comp.children)
@@ -1194,10 +1281,26 @@ def _place_item(svg: "_Svg", comp: CompInfo, cx: float, cy: float, child_w=CHILD
     """Draw a single component as a node, unitary group, or box."""
     if comp.category == "node":
         svg.node(cx, cy, comp)
+    elif comp.category == "endpoint":
+        svg.endpoint_label(cx, cy, _item_width(comp, child_w), comp)
     elif comp.children:
         svg.group(cx, cy, comp, child_w)
     else:
         svg.box(cx, cy, comp)
+
+
+def _endpoint(model: LoopModel, label: str) -> CompInfo:
+    """A loop inlet/outlet: a sleek node-with-label for real connection nodes
+    (plant and air loops), or a labelled pill where it is only a boundary."""
+    return CompInfo.endpoint(label) if model.endpoint_nodes else CompInfo.boundary(label)
+
+
+def _place_endpoint(svg: "_Svg", comp: CompInfo, cx: float, cy: float) -> None:
+    """Draw a loop endpoint as a node-with-label, or a boundary pill."""
+    if comp.category == "endpoint":
+        svg.endpoint_label(cx, cy, _chip_w(comp.type_label), comp)
+    else:
+        svg.box(cx, cy, comp, h=30)
 
 
 def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
@@ -1209,8 +1312,8 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
     # Build the ordered supply row (with inlet/outlet boundary chips). The DOAS
     # omits the inlet chip: its outdoor air enters from outside the loop via the
     # intake branch instead.
-    so = CompInfo.boundary(model.supply_outlet)
-    lead = [CompInfo.boundary(model.supply_inlet)] if model.show_supply_inlet else []
+    so = _endpoint(model, model.supply_outlet)
+    lead = [_endpoint(model, model.supply_inlet)] if model.show_supply_inlet else []
     supply_row = lead + model.supply + [so]
 
     # Compute supply widths and total inner width.
@@ -1406,6 +1509,8 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
         for comp, cx, w in zip(supply_row, centers, widths):
             if comp.category == "node":
                 svg.node(cx, top_y, comp)
+            elif comp.category == "endpoint":
+                svg.endpoint_label(cx, top_y, w, comp)
             elif comp.category == "oa":
                 oa_cx = cx
                 svg.box(cx, top_y, comp)
@@ -1428,19 +1533,40 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
             svg, model, inner_left, inner_right, rel_y, top_y, oa_cx
         )
 
-    # --- managers (float in hollow middle, dashed link to supply outlet) ---
+    # --- managers (float in hollow middle) ---
+    # Setpoint managers get a dial mounted on the right vertical arm, with the
+    # manager box linked to it (it controls a node on the loop). Other managers
+    # (e.g. availability) act on the whole loop and keep a link to the supply
+    # outlet. Gauges are collected and drawn last so they sit on top of the pipe.
+    setpoint_gauges: list[tuple[float, float, CompInfo]] = []
     if model.managers:
         my = band_top + supply_band_h + 6 + COMP_H / 2
         mgr_w = 176
         mx = inner_right - mgr_w / 2 - 8
         gap = 10
+        gauge_n = 0
         for i, mgr in enumerate(model.managers):
             cxx = mx - i * (mgr_w + gap)
             svg.box(cxx, my, mgr, w=mgr_w, h=COMP_H)
-        svg.add(
-            f'<line x1="{so_cx:.1f}" y1="{top_y + COMP_H / 2:.1f}" '
-            f'x2="{mx:.1f}" y2="{my - COMP_H / 2:.1f}" class="ctrl-link"/>'
-        )
+            box_right = cxx + mgr_w / 2
+            if "SetpointManager" in mgr.idd:
+                gy = min(
+                    top_y + CORNER_R + 30 + gauge_n * 40,
+                    bottom_y - CORNER_R - 14,
+                )
+                elbow_x = (box_right + right_x) / 2
+                svg.add(
+                    f'<path d="M {box_right:.1f} {my:.1f} H {elbow_x:.1f} '
+                    f'V {gy:.1f} H {right_x - 13:.1f}" class="ctrl-link" '
+                    f'fill="none"/>'
+                )
+                setpoint_gauges.append((right_x, gy, mgr))
+                gauge_n += 1
+            else:
+                svg.add(
+                    f'<line x1="{so_cx:.1f}" y1="{top_y + COMP_H / 2:.1f}" '
+                    f'x2="{cxx:.1f}" y2="{my - COMP_H / 2:.1f}" class="ctrl-link"/>'
+                )
 
     # --- demand: splitter / branches / mixer (right -> left) ---
     if model.demand_branches and any(model.demand_branches):
@@ -1456,6 +1582,10 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
     svg.corner(right_x, top_y, CORNER_R, "tr")
     svg.corner(left_x, bottom_y, CORNER_R, "bl")
     svg.corner(right_x, bottom_y, CORNER_R, "br")
+
+    # Setpoint dials sit on top of the loop pipe they are mounted on.
+    for gx, gy, mgr in setpoint_gauges:
+        svg.gauge(gx, gy, mgr, _ACCENT.get("manager", "#d97706"))
 
     body = "\n".join(svg.parts)
     svg_str = (
@@ -1705,8 +1835,8 @@ def _render_supply_branched(
     branches = model.supply_branches
     n = len(branches)
     pre, post = model.supply_pre, model.supply_post
-    si = CompInfo.boundary(model.supply_inlet)
-    so = CompInfo.boundary(model.supply_outlet)
+    si = _endpoint(model, model.supply_inlet)
+    so = _endpoint(model, model.supply_outlet)
     splitter = CompInfo(
         cid="ss" + uuid.uuid4().hex[:10], name="", type_label="Splitter",
         idd="", category="junction", fields=[],
@@ -1752,7 +1882,7 @@ def _render_supply_branched(
 
     # Left cluster piping + boxes.
     svg.pipe(left_x + CORNER_R, y, si_x - si_w / 2, y)
-    svg.box(si_x, y, si, h=30)
+    _place_endpoint(svg, si, si_x, y)
     prev_right = si_x + si_w / 2
     for comp, cx, w in pre_positions:
         svg.pipe(prev_right, y, cx - w / 2, y)
@@ -1788,7 +1918,7 @@ def _render_supply_branched(
         _place_item(svg, comp, cx, y)
         prev_right = cx + w / 2
     svg.pipe(prev_right, y, so_x - so_w / 2, y)
-    svg.box(so_x, y, so, h=30)
+    _place_endpoint(svg, so, so_x, y)
     svg.pipe(so_x + so_w / 2, y, right_x - CORNER_R, y)
     return so_x
 
@@ -1807,8 +1937,8 @@ def _render_demand(
         cid="m" + uuid.uuid4().hex[:10], name="", type_label="Mixer",
         idd="", category="junction", fields=[],
     )
-    di = CompInfo.boundary(model.demand_inlet)
-    do = CompInfo.boundary(model.demand_outlet)
+    di = _endpoint(model, model.demand_inlet)
+    do = _endpoint(model, model.demand_outlet)
 
     # x anchors (right -> left flow), sized to the actual chip labels
     di_w = _chip_w(di.type_label)
@@ -1818,10 +1948,8 @@ def _render_demand(
     do_x = inner_left + do_w / 2 + 2
     mix_x = do_x + do_w / 2 + 26 + NODE_D / 2
 
-    svg.box(di_x, bottom_y, di, h=30)
-    svg.node(split_x, bottom_y, splitter)
-    svg.node(mix_x, bottom_y, mixer)
-    svg.box(do_x, bottom_y, do, h=30)
+    _place_endpoint(svg, di, di_x, bottom_y)
+    _place_endpoint(svg, do, do_x, bottom_y)
 
     svg.pipe(di_x - di_w / 2, bottom_y, split_x + NODE_D / 2, bottom_y)
     svg.pipe(mix_x - NODE_D / 2, bottom_y, do_x + do_w / 2, bottom_y)
@@ -1855,6 +1983,11 @@ def _render_demand(
             for comp, cx, _w in xs:
                 _place_item(svg, comp, cx, by)
 
+    # Draw the splitter/mixer junctions last so the branch piping that meets
+    # them does not paint over the node marks.
+    svg.node(split_x, bottom_y, splitter)
+    svg.node(mix_x, bottom_y, mixer)
+
 
 # --------------------------------------------------------------------------- #
 # Interactive HTML wrapper
@@ -1887,6 +2020,13 @@ _CSS = """
 .osm-loop .sizing-hit:hover .sizing-pill {{ stroke: #d97706; stroke-width: 1.8;
   fill: #fffbeb; }}
 .osm-loop .sizing-hit.selected .sizing-pill {{ stroke: #d97706; stroke-width: 2.2; }}
+.osm-loop .gauge-bg {{ fill: #ffffff; stroke: #cbb27a; stroke-width: 1.3;
+  filter: drop-shadow(0 1px 1px rgba(0,0,0,0.12)); }}
+.osm-loop .gauge-arc {{ fill: none; stroke-width: 2; stroke-linecap: round; }}
+.osm-loop .gauge-needle {{ fill: none; stroke-width: 1.6; stroke-linecap: round; }}
+.osm-loop .comp.gauge {{ cursor: pointer; }}
+.osm-loop .comp.gauge:hover .gauge-bg {{ stroke: #d97706; stroke-width: 2; }}
+.osm-loop .comp.gauge.selected .gauge-bg {{ stroke: #d97706; stroke-width: 2.4; }}
 .osm-loop .pipe {{ stroke: #3f4753; stroke-width: 2.4; stroke-linecap: round; }}
 .osm-loop .flow-arrow {{ fill: #3f4753; stroke: none; }}
 .osm-loop .ctrl-link {{ stroke: #d97706; stroke-width: 1.6; stroke-dasharray: 4 3; }}
@@ -1900,6 +2040,8 @@ _CSS = """
 .osm-loop .t-type {{ font-size: 10.5px; font-weight: 600; fill: #1f2933; }}
 .osm-loop .t-name {{ font-size: 9.5px; fill: #5b6470; }}
 .osm-loop .t-node {{ font-size: 9px; fill: #3f4753; font-weight: 500; }}
+.osm-loop .t-endpoint {{ font-size: 8.5px; fill: #707a86; font-weight: 700;
+  letter-spacing: 0.7px; text-transform: uppercase; }}
 .osm-loop .t-oa-label {{ font-size: 9.5px; fill: #0e7490; font-weight: 600; }}
 .osm-loop .comp {{ cursor: pointer; }}
 .osm-loop .comp .box, .osm-loop .comp .node-hit {{ transition: filter .1s; }}
@@ -1907,16 +2049,16 @@ _CSS = """
 .osm-loop .node-hit {{ fill: transparent; }}
 .osm-loop .comp.selected .box {{ stroke: #2563eb; stroke-width: 2.2; }}
 .osm-loop .tooltip {{ position: absolute; z-index: 20; pointer-events: none;
-  max-width: 290px; background: #1f2933; color: #f3f4f6; border-radius: 6px;
-  padding: 8px 10px; font-size: 11px; line-height: 1.4; opacity: 0;
+  max-width: 340px; background: #1f2933; color: #f3f4f6; border-radius: 6px;
+  padding: 8px 11px; font-size: 11px; line-height: 1.4; opacity: 0;
   transition: opacity .08s; box-shadow: 0 4px 14px rgba(0,0,0,0.3); }}
 .osm-loop .tooltip.show {{ opacity: 1; }}
 .osm-loop .tooltip .tt-type {{ font-weight: 700; }}
 .osm-loop .tooltip .tt-name {{ color: #93c5fd; margin-bottom: 4px; }}
-.osm-loop .tooltip table {{ border-collapse: collapse; }}
+.osm-loop .tooltip table {{ border-collapse: collapse; width: 100%; }}
 .osm-loop .tooltip td {{ padding: 1px 0; vertical-align: top; }}
-.osm-loop .tooltip td.k {{ color: #cbd5e1; padding-right: 8px; white-space: nowrap; }}
-.osm-loop .tooltip td.v {{ color: #f8fafc; }}
+.osm-loop .tooltip td.k {{ color: #cbd5e1; padding-right: 14px; white-space: normal; }}
+.osm-loop .tooltip td.v {{ color: #f8fafc; text-align: right; white-space: nowrap; }}
 .osm-loop .tooltip .more {{ color: #94a3b8; font-style: italic; margin-top: 3px; }}
 .osm-loop .panel {{ margin-top: 8px; background: #fff; border: 1px solid #c2c7cf;
   border-radius: 6px; padding: 0; display: none; max-height: 280px; overflow: auto; }}

@@ -37,6 +37,24 @@ class Model(OsmObject):
             return cls(os_model.get())
         raise ValueError(f"Could not load model from {path}")
 
+    @property
+    def name(self) -> str | None:
+        """The building's name.
+
+        An OpenStudio ``Model`` itself is unnamed (its ``name()`` is the
+        Workspace accessor that takes a handle); by convention the model's name
+        is the ``Building`` object's name, which this gets and sets.
+        """
+        try:
+            value = self._os_obj.getBuilding().nameString().strip()
+        except Exception:
+            return None
+        return value or None
+
+    @name.setter
+    def name(self, value: str) -> None:
+        self._os_obj.getBuilding().setName(value)
+
     def save(self, path: str, overwrite: bool = False):
         """Save model to an OSM file."""
         return self._os_obj.save(openstudio.toPath(path), overwrite)
@@ -309,6 +327,26 @@ class Model(OsmObject):
             display(HTML(dashboard._repr_html_()))
         except ImportError:
             print(dashboard._repr_html_())
+
+    def floor_plan(self) -> None:
+        """Render an interactive 2D floor plan in a Jupyter notebook.
+
+        Draws the building's spaces as a top-down plan, one level at a time
+        (level buttons across the top). Spaces are colored by space type;
+        pan/zoom with the mouse, search by name, click a space to inspect its
+        type, zone, level, and floor area, and toggle space types via the
+        legend.
+        """
+        from .floor_plan import render_floor_plan
+
+        title = (self.name or "Model") + " — Floor Plan"
+        plan = render_floor_plan(self._os_obj, title=title)
+        try:
+            from IPython.display import HTML, display
+
+            display(HTML(plan._repr_html_()))
+        except ImportError:
+            print(plan._repr_html_())
 
     @property
     def zone_hvac_equipment_lists(self) -> list[OsmObject]:
