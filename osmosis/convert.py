@@ -22,6 +22,12 @@ class Convert:
     GPM_TO_L_PER_SECOND = GPM_TO_CUBIC_METERS_PER_SECOND * 1000.0  # ~0.0630902
     L_PER_SECOND_TO_GPM = 1 / GPM_TO_L_PER_SECOND
 
+    # power per water flow rate (e.g. Sizing:Plant / pump W-s/m³ fields)
+    W_S_M3_TO_W_PER_L_S = 1 / 1000.0  # W per m³/s -> W per L/s
+    W_PER_L_S_TO_W_S_M3 = 1000.0
+    W_S_M3_TO_W_PER_GPM = GPM_TO_CUBIC_METERS_PER_SECOND  # ~6.30902e-5
+    W_PER_GPM_TO_W_S_M3 = CUBIC_METERS_PER_SECOND_TO_GPM  # ~15850.3
+
     # blower-door pressure exponent: scale infiltration from 75 Pa to 5 Pa
     PA_FACTOR_75_TO_5 = (5.0 / 75.0) ** 0.6  # ~0.1969 (flow exponent n=0.6)
 
@@ -118,6 +124,26 @@ class Convert:
     @staticmethod
     def l_per_second_to_gpm(value: float) -> float:
         return value * Convert.L_PER_SECOND_TO_GPM
+
+    @staticmethod
+    def w_s_m3_to_w_per_l_s(value: float) -> float:
+        """Power per water flow: W-s/m³ (W per m³/s) -> W per L/s."""
+        return value * Convert.W_S_M3_TO_W_PER_L_S
+
+    @staticmethod
+    def w_per_l_s_to_w_s_m3(value: float) -> float:
+        """Power per water flow: W per L/s -> W-s/m³ (W per m³/s)."""
+        return value * Convert.W_PER_L_S_TO_W_S_M3
+
+    @staticmethod
+    def w_s_m3_to_w_per_gpm(value: float) -> float:
+        """Power per water flow: W-s/m³ (W per m³/s) -> W per US GPM."""
+        return value * Convert.W_S_M3_TO_W_PER_GPM
+
+    @staticmethod
+    def w_per_gpm_to_w_s_m3(value: float) -> float:
+        """Power per water flow: W per US GPM -> W-s/m³ (W per m³/s)."""
+        return value * Convert.W_PER_GPM_TO_W_S_M3
 
     @staticmethod
     def pa_75_to_5(value: float) -> float:
