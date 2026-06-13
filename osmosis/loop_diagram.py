@@ -193,23 +193,39 @@ def _component_fields(raw) -> list[tuple[str, str]]:
     return fields
 
 
+def _field_unit_str(idd, i: int) -> str:
+    """Return the E+ SI unit string for IDD field index *i*, or ``''``."""
+    try:
+        opt = idd.getField(i)
+        if not opt.is_initialized():
+            return ""
+        fobj = opt.get()
+        u = fobj.units()
+        if hasattr(u, "is_initialized"):
+            return u.get() if u.is_initialized() else ""
+        return str(u) if u else ""
+    except (AttributeError, Exception):
+        return ""
+
+
 def _component_fields_editable(
     raw,
-) -> tuple[list[tuple[str, str]], list[str]]:
+) -> tuple[list[tuple[str, str]], list[str], list[str]]:
     """Like ``_component_fields`` but also registers each field in ``_EDIT_STORE``.
 
-    Returns ``(fields, field_ids)`` where ``field_ids[i]`` is the key that
-    ``_osmosis_apply_edit`` uses to look up the raw object + field index for
-    ``fields[i]``.  Read-only computed fields (from ``_sizing_fields`` etc.)
-    don't go through this path and stay unregistered.
+    Returns ``(fields, field_ids, field_units)`` where ``field_ids[i]`` is the
+    key that ``_osmosis_apply_edit`` uses to look up the raw object + field
+    index for ``fields[i]``, and ``field_units[i]`` is the E+ SI unit string
+    (e.g. ``"W"``, ``"m3/s"``, ``"C"``) for display-unit conversion.
     """
     fields: list[tuple[str, str]] = []
     field_ids: list[str] = []
+    field_units: list[str] = []
     try:
         idd = raw.iddObject()
         num = raw.numFields()
     except (AttributeError, Exception):
-        return fields, field_ids
+        return fields, field_ids, field_units
 
     idd_type = _idd_type(raw)
     for i in range(num):
@@ -240,7 +256,8 @@ def _component_fields_editable(
             )
             fields.append((name.strip(), value))
             field_ids.append(fid)
-    return fields, field_ids
+            field_units.append(_field_unit_str(idd, i))
+    return fields, field_ids, field_units
 
 
 # Category drives the icon glyph and accent color. Order matters: the first
@@ -327,11 +344,12 @@ class CompInfo:
     fields: list[tuple[str, str]] = field(default_factory=list)
     # Parallel to fields: UUID keys into _EDIT_STORE. Empty string = read-only.
     field_ids: list[str] = field(default_factory=list)
+    field_units: list[str] = field(default_factory=list)
     children: list["CompInfo"] = field(default_factory=list)  # unitary parts
 
     @classmethod
     def from_raw(cls, raw, *, category: str | None = None) -> "CompInfo":
-        fields, field_ids = _component_fields_editable(raw)
+        fields, field_ids, field_units = _component_fields_editable(raw)
         return cls(
             cid="c" + uuid.uuid4().hex[:10],
             name=raw.nameString().strip(),
@@ -340,6 +358,7 @@ class CompInfo:
             category=category or _category(raw),
             fields=fields,
             field_ids=field_ids,
+            field_units=field_units,
         )
 
     @classmethod
@@ -438,6 +457,7 @@ class LoopModel:
     sizing_idd: str = ""
     sizing_fields: list[tuple[str, str]] = field(default_factory=list)
     sizing_field_ids: list[str] = field(default_factory=list)
+    sizing_field_units: list[str] = field(default_factory=list)
 
 
 def _supply_items(raw, *, include_oa: bool) -> tuple[list[CompInfo], list[CompInfo], list[CompInfo], bool, CompInfo | None, CompInfo | None]:
@@ -536,17 +556,17 @@ def _supply_items(raw, *, include_oa: bool) -> tuple[list[CompInfo], list[CompIn
     return supply, oa_components, relief_components, has_oa, oa_node, relief_node
 
 
-def _sizing_fields(obj) -> tuple[list[tuple[str, str]], list[str]]:
-    """IDD fields (and edit-store IDs) of a sizing object, safely.
+def _sizing_fields(obj) -> tuple[list[tuple[str, str]], list[str], list[str]]:
+    """IDD fields (edit-store IDs, and E+ unit strings) of a sizing object, safely.
 
-    Returns ``(fields, field_ids)``; both lists are empty on any failure.
+    Returns ``(fields, field_ids, field_units)``; all lists are empty on any failure.
     """
     if obj is None:
-        return [], []
+        return [], [], []
     try:
         return _component_fields_editable(obj)
     except (AttributeError, Exception):
-        return [], []
+        return [], [], []
 
 
 def extract_air_loop(raw, *, minimize_demand: bool = False) -> LoopModel:
@@ -623,6 +643,7 @@ def extract_air_loop(raw, *, minimize_demand: bool = False) -> LoopModel:
         sizing_idd=_idd_type(sizing) if sizing is not None else "",
         sizing_fields=(_sf := _sizing_fields(sizing))[0],
         sizing_field_ids=_sf[1],
+        sizing_field_units=_sf[2],
     )
 
 
@@ -763,6 +784,7 @@ def extract_doas(raw) -> LoopModel:
         sizing_idd=_idd_type(controller) if controller is not None else "",
         sizing_fields=(_sf2 := _sizing_fields(controller))[0],
         sizing_field_ids=_sf2[1],
+        sizing_field_units=_sf2[2],
     )
 
 
@@ -924,6 +946,7 @@ def extract_plant_loop(raw) -> LoopModel:
         sizing_idd=_idd_type(sizing) if sizing is not None else "",
         sizing_fields=(_sf3 := _sizing_fields(sizing))[0],
         sizing_field_ids=_sf3[1],
+        sizing_field_units=_sf3[2],
     )
 
 
@@ -1379,6 +1402,7 @@ class _Svg:
             "accent": _ACCENT.get(comp.category, "#475569"),
             "fields": comp.fields,
             "field_ids": comp.field_ids,
+            "field_units": comp.field_units,
         }
 
 
@@ -1640,6 +1664,7 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
                 category="manager",
                 fields=model.sizing_fields,
                 field_ids=model.sizing_field_ids,
+                field_units=model.sizing_field_units,
             )
             svg._register(sizing)
             pill_w, pill_h = 168.0, 30.0
@@ -2255,6 +2280,10 @@ _CSS = """
 .osm-loop .panel .fed.fed-err {{ border-color: #dc2626; background: #fef2f2; }}
 .osm-loop .panel .edit-hint {{ font-size: 10px; color: #94a3b8;
   padding: 2px 10px 8px; font-style: italic; }}
+.osm-loop .toolbar .unit-sep {{ width: 1px; height: 18px; background: #c2c7cf;
+  margin: 0 3px; flex: none; }}
+.osm-loop .toolbar .unit-btn.active {{ background: #2563eb; color: #fff;
+  border-color: #1d4ed8; }}
 """
 
 _JS = r"""
@@ -2267,6 +2296,8 @@ _JS = r"""
   var tooltip = root.querySelector('.tooltip');
   var panel = root.querySelector('.panel');
   var zoom = 1;
+  var unitMode = 0;       // 0=E+ raw, 1=engineering SI, 2=IP
+  var currentPanelInfo = null;
 
   function applyZoom() {{ canvas.style.transform = 'scale(' + zoom + ')'; }}
   root.querySelector('[data-act="in"]').onclick = function() {{ zoom = Math.min(3, zoom*1.25); applyZoom(); }};
@@ -2279,18 +2310,80 @@ _JS = r"""
     applyZoom();
   }};
 
-  function fieldsTable(fields, fieldIds, limit, editable) {{
+  // Unit conversion table: E+ unit -> {{ si: [scale, suffix, decimals], ip: [...] }}
+  // Temperature 'C' uses a special scale sentinel 'temp_f' for °F = °C*1.8+32.
+  // 'm3/s' has an extra ip_w entry used when the field name suggests water flow.
+  var CONV = {{
+    'W':        {{ si: [0.001,    'kW',        3], ip: [0.003412,  'MBH',              3] }},
+    'm3/s':     {{ si: [1000,     'L/s',       2], ip: [2118.88,   'CFM',              1], ip_w: [15850.3, 'GPM', 1] }},
+    'kg/s':     {{ si: [1,        'kg/s',      4], ip: [132.28,    'lb/min',           2] }},
+    'C':        {{ si: [1,        '°C',   2], ip: ['temp_f',  '°F',          1] }},
+    'deltaC':   {{ si: [1,        'Δ°C', 2], ip: [1.8,   'Δ°F',    1] }},
+    'Pa':       {{ si: [0.001,    'kPa',       3], ip: [0.004015,  'in.H₂O',      4] }},
+    'm/s':      {{ si: [1,        'm/s',       3], ip: [196.85,    'fpm',              1] }},
+    'm':        {{ si: [1,        'm',         3], ip: [3.2808,    'ft',               3] }},
+    'm2':       {{ si: [1,        'm²',   3], ip: [10.764,    'ft²',         2] }},
+    'm3':       {{ si: [1,        'm³',   3], ip: [35.315,    'ft³',         2] }},
+    'W/(m2.K)': {{ si: [1,        'W/(m²·K)', 3], ip: [0.1761, 'BTU/(h·ft²·°F)', 4] }},
+    'W/K':      {{ si: [1,        'W/K',       3], ip: [0.5275,    'BTU/(h·°F)', 3] }},
+    'W/m2':     {{ si: [1,        'W/m²', 3], ip: [0.3170,   'BTU/(h·ft²)', 4] }},
+    'J/kg':     {{ si: [0.001,    'kJ/kg',     2], ip: [0.000430,  'BTU/lb',           4] }},
+    'kg/m3':    {{ si: [1,        'kg/m³',3], ip: [0.06243,   'lb/ft³',      4] }},
+    '1/m':      {{ si: [1,        '1/m',       3], ip: [0.3048,    '1/ft',             3] }}
+  }};
+
+  function _convEntry(unit, fname, mode) {{
+    var c = CONV[unit];
+    if (!c) return null;
+    var entry = (mode === 1) ? c.si : c.ip;
+    if (mode === 2 && unit === 'm3/s' && c.ip_w && /water|flow.*rate/i.test(fname))
+      entry = c.ip_w;
+    return entry || null;
+  }}
+
+  function convertFwd(rawVal, unit, fname, mode) {{
+    if (mode === 0 || !unit) return rawVal;
+    var s = String(rawVal).trim();
+    var lo = s.toLowerCase();
+    if (!s || lo === 'autosize' || lo === 'autocalculate') return s;
+    var num = parseFloat(s);
+    if (isNaN(num)) return s;
+    var e = _convEntry(unit, fname, mode);
+    if (!e) return s;
+    var val = (e[0] === 'temp_f') ? num * 1.8 + 32 : num * e[0];
+    return val.toFixed(e[2]) + ' ' + e[1];
+  }}
+
+  function convertBack(dispVal, unit, fname, mode) {{
+    if (mode === 0 || !unit) return dispVal;
+    var s = String(dispVal).trim();
+    var lo = s.toLowerCase();
+    if (!s || lo === 'autosize' || lo === 'autocalculate') return s;
+    var num = parseFloat(s);   // strips any unit suffix automatically
+    if (isNaN(num)) return s;
+    var e = _convEntry(unit, fname, mode);
+    if (!e) return s;
+    var val = (e[0] === 'temp_f') ? (num - 32) / 1.8 : num / e[0];
+    return String(val);
+  }}
+
+  function fieldsTable(fields, fieldIds, fieldUnits, limit, editable) {{
     if (!fields.length) return '';
     var rows = fields;
     var ids = fieldIds || [];
+    var units = fieldUnits || [];
     var more = 0;
     if (limit && fields.length > limit) {{ rows = fields.slice(0, limit); more = fields.length - limit; }}
     var html = '<table>';
     rows.forEach(function(f, i) {{
       var fid = ids[i];
+      var unit = units[i] || '';
+      var dispVal = convertFwd(f[1], unit, f[0], unitMode);
       var valCell = (editable && fid)
-        ? '<input class="fed" data-fid="' + esc(fid) + '" value="' + esc(f[1]) + '" title="Press Enter or Tab to apply">'
-        : esc(f[1]);
+        ? '<input class="fed" data-fid="' + esc(fid) + '" data-unit="' + esc(unit)
+            + '" data-fname="' + esc(f[0]) + '" value="' + esc(dispVal)
+            + '" title="Press Enter or Tab to apply">'
+        : esc(dispVal);
       html += '<tr><td class="k">' + esc(f[0]) + '</td><td class="v">' + valCell + '</td></tr>';
     }});
     html += '</table>';
@@ -2357,10 +2450,24 @@ _JS = r"""
     }}
   }}
 
+  function _bindPanelInputs() {{
+    panel.querySelectorAll('.fed').forEach(function(inp) {{
+      inp.addEventListener('keydown', function(e) {{
+        if (e.key === 'Enter') {{ e.preventDefault(); inp.blur(); }}
+      }});
+      inp.addEventListener('change', function() {{
+        var unit = inp.getAttribute('data-unit') || '';
+        var fname = inp.getAttribute('data-fname') || '';
+        var eVal = convertBack(inp.value, unit, fname, unitMode);
+        applyEdit(inp.getAttribute('data-fid'), eVal, inp);
+      }});
+    }});
+  }}
+
   function showTooltip(info, evt) {{
     var html = '<div class="tt-type">' + esc(info.type) + '</div>';
     if (info.name) html += '<div class="tt-name">' + esc(info.name) + '</div>';
-    html += fieldsTable(info.fields, [], 6, false);
+    html += fieldsTable(info.fields, [], info.field_units || [], 6, false);
     if (!info.fields.length && !info.name) html += '<div class="more">No editable fields</div>';
     tooltip.innerHTML = html;
     tooltip.classList.add('show');
@@ -2379,6 +2486,7 @@ _JS = r"""
   function hideTooltip() {{ tooltip.classList.remove('show'); }}
 
   function showPanel(info) {{
+    currentPanelInfo = info;
     var html = '<div class="ph"><span class="dot" style="background:' + info.accent + '"></span>';
     html += '<span class="pt">' + esc(info.type) + '</span>';
     if (info.name) html += '<span class="pn">' + esc(info.name) + '</span>';
@@ -2386,7 +2494,7 @@ _JS = r"""
     var fids = info.field_ids || [];
     var hasEditable = fids.some(function(id) {{ return !!id; }});
     if (info.fields.length) {{
-      html += fieldsTable(info.fields, fids, 0, true);
+      html += fieldsTable(info.fields, fids, info.field_units || [], 0, true);
       if (hasEditable) html += '<div class="edit-hint">Press Enter or Tab after editing a value to write it to the model.</div>';
     }} else {{
       html += '<div class="empty">No editable fields for this object.</div>';
@@ -2394,20 +2502,26 @@ _JS = r"""
     panel.innerHTML = html;
     panel.classList.add('show');
     panel.querySelector('.px').onclick = function() {{ closePanel(); }};
-    panel.querySelectorAll('.fed').forEach(function(inp) {{
-      inp.addEventListener('keydown', function(e) {{
-        if (e.key === 'Enter') {{ e.preventDefault(); inp.blur(); }}
-      }});
-      inp.addEventListener('change', function() {{
-        applyEdit(inp.getAttribute('data-fid'), inp.value, inp);
-      }});
-    }});
+    _bindPanelInputs();
   }}
   function closePanel() {{
+    currentPanelInfo = null;
     panel.classList.remove('show');
     var sel = root.querySelector('.comp.selected');
     if (sel) sel.classList.remove('selected');
   }}
+
+  // Unit toggle: E+ / SI / IP
+  root.querySelectorAll('.unit-btn').forEach(function(btn) {{
+    btn.addEventListener('click', function() {{
+      var act = btn.getAttribute('data-act');
+      unitMode = (act === 'unit-si') ? 1 : (act === 'unit-ip') ? 2 : 0;
+      root.querySelectorAll('.unit-btn').forEach(function(b) {{
+        b.classList.toggle('active', b === btn);
+      }});
+      if (currentPanelInfo) {{ showPanel(currentPanelInfo); }}
+    }});
+  }});
 
   root.querySelectorAll('.comp').forEach(function(el) {{
     var info = data[el.getAttribute('data-cid')];
@@ -2466,6 +2580,10 @@ class LoopDiagram:
     <button data-act="reset" title="Actual size">100%</button>
     <button data-act="in" title="Zoom in">+</button>
     <button data-act="fit" title="Fit width">Fit</button>
+    <span class="unit-sep"></span>
+    <button data-act="unit-ep" class="unit-btn active" title="OpenStudio/EnergyPlus native units">E+</button>
+    <button data-act="unit-si" class="unit-btn" title="Engineering SI  (kW · L/s · °C)">SI</button>
+    <button data-act="unit-ip" class="unit-btn" title="Imperial  (MBH · CFM · °F)">IP</button>
   </div>
   <div class="viewport"><div class="canvas">{self._svg}</div></div>
   <div class="tooltip"></div>

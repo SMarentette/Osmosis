@@ -321,6 +321,7 @@ def _schedule_info(label: str, sched_raw, kind: str) -> SchedInfo:
         category=_SCHED_CATEGORY.get(kind, "manager"),
         fields=(_sf := _component_fields_editable(sched_raw))[0],
         field_ids=_sf[1],
+        field_units=_sf[2],
     )
     return SchedInfo(comp, missing=False)
 
@@ -356,13 +357,14 @@ def extract_thermal_zone(raw) -> ZoneModel:
 
     # Clicking the zone surfaces its own fields followed by its Sizing:Zone
     # (ZoneSizing) parameters.
-    zone_fields, zone_field_ids = _component_fields_editable(raw)
+    zone_fields, zone_field_ids, zone_field_units = _component_fields_editable(raw)
     sizing_getter = getattr(raw, "sizingZone", None)
     if sizing_getter is not None:
         try:
-            sz_fields, sz_ids = _component_fields_editable(sizing_getter())
+            sz_fields, sz_ids, sz_units = _component_fields_editable(sizing_getter())
             zone_fields += [(f"Sizing: {k}", v) for k, v in sz_fields]
             zone_field_ids += sz_ids
+            zone_field_units += sz_units
         except (AttributeError, Exception):
             pass
 
@@ -374,6 +376,7 @@ def extract_thermal_zone(raw) -> ZoneModel:
         category="zone",
         fields=zone_fields,
         field_ids=zone_field_ids,
+        field_units=zone_field_units,
     )
 
     return ZoneModel(
@@ -829,6 +832,10 @@ class ZoneDiagram:
     <button data-act="reset" title="Actual size">100%</button>
     <button data-act="in" title="Zoom in">+</button>
     <button data-act="fit" title="Fit width">Fit</button>
+    <span class="unit-sep"></span>
+    <button data-act="unit-ep" class="unit-btn active" title="OpenStudio/EnergyPlus native units">E+</button>
+    <button data-act="unit-si" class="unit-btn" title="Engineering SI  (kW · L/s · °C)">SI</button>
+    <button data-act="unit-ip" class="unit-btn" title="Imperial  (MBH · CFM · °F)">IP</button>
   </div>
   <div class="viewport"><div class="canvas">{self._svg}</div></div>
   <div class="tooltip"></div>
