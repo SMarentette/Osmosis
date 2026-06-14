@@ -7,7 +7,13 @@ import openstudio
 
 from ..convert import Convert
 from . import _db, _sb10
-from .enums import ScheduleTemplates, SpaceTemplates, Standards
+from .enums import (
+    ScheduleTemplates,
+    SpaceTemplates,
+    Standards,
+    VentilationStandard,
+    VentilationTemplate,
+)
 
 if TYPE_CHECKING:
     from ..model import Model
@@ -179,16 +185,96 @@ def _build_space_type(
         inst.setName(f"{base} People")
         inst.setSpaceType(raw_st)
 
-    # Service hot water (NECB: W per occupant)
+    # Service hot water (NECB: W per occupant) is stored as metadata on the
+    # SpaceType and read back via ``SpaceType.dhw_load`` — it is a per-occupant
+    # design value, not a space equipment load object.
     if rec.dhw_w_per_person:
-        defn = openstudio.model.HotWaterEquipmentDefinition(raw_model)
-        defn.setName(f"{base} SHW Def")
-        defn.setWattsperPerson(rec.dhw_w_per_person)
-        inst = openstudio.model.HotWaterEquipment(defn)
-        inst.setName(f"{base} SHW")
-        inst.setSpaceType(raw_st)
+        st.dhw_load = rec.dhw_w_per_person
 
     return st
+
+
+# --------------------------------------------------------------------------- #
+# Ventilation templates (ASHRAE 62.1)
+# --------------------------------------------------------------------------- #
+def load_ventilation_template(
+    model: "Model",
+    standard: VentilationStandard,
+    template,
+    *,
+    name: str | None = None,
+):
+    """Create a DesignSpecificationOutdoorAir from an ASHRAE 62.1 rate.
+
+    Builds an outdoor-air spec with the per-person and per-area ventilation
+    rates for the chosen edition and space type, using the ``Sum`` method (the
+    62.1 breathing-zone combination).  Assign the result to a Space or SpaceType
+    via ``space.outdoor_air_definition = spec``.
+
+    Args:
+        model: Target model.
+        standard: A :class:`VentilationStandard` member (the 62.1 edition).
+        template: A :class:`VentilationTemplate` member or a
+            ``"Primary - Secondary"`` name/slug.
+        name: Name for the spec; defaults to the catalog name.
+
+    Returns:
+        The created ``DesignSpecificationOutdoorAir`` (wrapped).
+    """
+    if isinstance(template, VentilationTemplate):
+        primary, secondary = template.value
+    else:  # "Primary - Secondary" or just a secondary room name
+        text = str(template)
+        primary, _, secondary = text.partition(" - ")
+        if not secondary:
+            primary, secondary = "", text
+
+    records = _db.ventilation_records(standard.year)
+    by_full = {_db.slugify(rec.name): rec for rec in records}
+    rec = by_full.get(_db.slugify(f"{primary} - {secondary}"))
+    if rec is None:
+        # Primary category names drift across editions; the secondary room
+        # type is stable, so fall back to it when it identifies one row.
+        sec_slug = _db.slugify(secondary)
+        matches = [r for r in records if _db.slugify(r.secondary) == sec_slug]
+        if len(matches) == 1:
+            rec = matches[0]
+        elif len(matches) > 1:
+            options = ", ".join(sorted(m.primary for m in matches))
+            raise KeyError(
+                f"{secondary!r} is ambiguous in ASHRAE 62.1-{standard.year}; "
+                f"it appears under: {options}. Pass a more specific template."
+            )
+    if rec is None:
+        hint = ", ".join(sorted(by_full)[:6])
+        raise KeyError(
+            f"No ventilation template matching "
+            f"{_db.slugify(f'{primary} - {secondary}')!r} in "
+            f"ASHRAE 62.1-{standard.year}. Available include: {hint}, ..."
+        )
+
+    spec = openstudio.model.DesignSpecificationOutdoorAir(model.raw)
+    spec.setName(name or f"{rec.name} Ventilation")
+    spec.setOutdoorAirMethod("Sum")
+
+    if rec.rate_per_person_cfm:
+        spec.setOutdoorAirFlowperPerson(
+            rec.rate_per_person_cfm * Convert.CFM_TO_M3_PER_SECOND
+        )
+    if rec.rate_per_area:
+        unit = (rec.rate_per_area_unit or "").lower()
+        if "room" in unit:  # cfm/room -> a per-zone flow (m3/s)
+            spec.setOutdoorAirFlowRate(
+                rec.rate_per_area * Convert.CFM_TO_M3_PER_SECOND
+            )
+        else:  # cfm/ft2 -> m3/s.m2
+            spec.setOutdoorAirFlowperFloorArea(
+                rec.rate_per_area * Convert.CFM_FT2_TO_M3_S_M2
+            )
+
+    from ..registry import wrap
+
+    return wrap(spec)
 
 
 # --------------------------------------------------------------------------- #

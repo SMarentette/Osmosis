@@ -66,6 +66,12 @@ def _osmosis_fp_apply(msg: dict) -> int:
             if opt is not None and opt.is_initialized():
                 if _safe(lambda: sp.setDefaultConstructionSet(opt.get()), False):
                     applied += 1
+        oa_name = ch.get("outdoor_air")
+        if oa_name:
+            opt = _safe(lambda: os_model.getDesignSpecificationOutdoorAirByName(oa_name))
+            if opt is not None and opt.is_initialized():
+                if _safe(lambda: sp.setDesignSpecificationOutdoorAir(opt.get()), False):
+                    applied += 1
         for key, val in (ch.get("props") or {}).items():
             ap = _safe(lambda: sp.additionalProperties())
             if ap is not None and _safe(lambda: ap.setFeature(key, str(val)), False):
@@ -162,6 +168,7 @@ class SpaceShape:
     heating_plant: str = ""
     cooling_plant: str = ""
     construction_set: str = ""
+    outdoor_air: str = ""
     additional_props: dict = field(default_factory=dict)
     surfaces_3d: list = field(default_factory=list)
     # Each entry: {"t": surface_type_str, "v": [[x,y,z],...], "s": [{"t": ss_type, "v": [[x,y,z],...]}]}
@@ -178,6 +185,7 @@ class FloorPlanModel:
     # for the Properties-panel assign dropdowns.
     all_space_types: list[str] = field(default_factory=list)
     all_construction_sets: list[str] = field(default_factory=list)
+    all_outdoor_air: list[str] = field(default_factory=list)
 
 
 def _safe(fn, default=None):
@@ -277,6 +285,11 @@ def _space_construction_set_name(space) -> str:
     return (cs.nameString().strip() if cs is not None else "") or ""
 
 
+def _space_outdoor_air_name(space) -> str:
+    oa = _opt(_safe(lambda: space.designSpecificationOutdoorAir()))
+    return (oa.nameString().strip() if oa is not None else "") or ""
+
+
 def _space_additional_props(space) -> dict[str, str]:
     ap = _safe(lambda: space.additionalProperties())
     if ap is None:
@@ -350,6 +363,7 @@ def extract_floor_plan(model) -> FloorPlanModel:
 
         heating, cooling = _zone_plants(zone_raw)
         cs_name = _space_construction_set_name(space)
+        oa_name = _space_outdoor_air_name(space)
         add_props = _space_additional_props(space)
 
         for pname in add_props:
@@ -367,6 +381,7 @@ def extract_floor_plan(model) -> FloorPlanModel:
             heating_plant=heating,
             cooling_plant=cooling,
             construction_set=cs_name,
+            outdoor_air=oa_name,
             additional_props=add_props,
             surfaces_3d=_space_surfaces_3d(space),
             raw=space,
@@ -384,6 +399,12 @@ def extract_floor_plan(model) -> FloorPlanModel:
          if cs.nameString().strip()),
         key=str.lower,
     )
+    all_outdoor_air = sorted(
+        (oa.nameString().strip()
+         for oa in _safe(lambda: list(model.getDesignSpecificationOutdoorAirs()), []) or []
+         if oa.nameString().strip()),
+        key=str.lower,
+    )
 
     levels = sorted(level_z, key=lambda name: (level_z[name], name))
     return FloorPlanModel(
@@ -393,6 +414,7 @@ def extract_floor_plan(model) -> FloorPlanModel:
         additional_prop_names=sorted(all_prop_names),
         all_space_types=all_space_types,
         all_construction_sets=all_construction_sets,
+        all_outdoor_air=all_outdoor_air,
     )
 
 
@@ -644,6 +666,12 @@ _CSS = """
 #{wid} .fp-copy-btn:not(:disabled):hover {{ border-color: {accent_border};
   color: {accent}; background: {accent_soft}; }}
 #{wid} .fp-copy-btn:disabled {{ opacity: .35; cursor: default; }}
+#{wid} .fp-selectall-btn {{ cursor: pointer; border: 1px solid {border2};
+  border-radius: 8px; padding: 4px 11px; background: {chip_bg}; color: {muted};
+  font: 600 12px/1 "Segoe UI", Arial, sans-serif; white-space: nowrap;
+  transition: all .12s; }}
+#{wid} .fp-selectall-btn:hover {{ border-color: {accent_border};
+  color: {accent}; background: {accent_soft}; }}
 #{wid} .fp-sel-badge {{ font-size: 11.5px; color: {accent}; font-weight: 600;
   background: {accent_soft}; border: 1px solid {accent_border};
   border-radius: 999px; padding: 1px 8px; white-space: nowrap;
@@ -771,6 +799,7 @@ _JS = r"""
     if (info.heating_plant) h += kv('Heating Plant', info.heating_plant);
     if (info.cooling_plant) h += kv('Cooling Plant', info.cooling_plant);
     if (info.construction_set) h += kv('Construction Set', info.construction_set);
+    if (info.outdoor_air) h += kv('Outdoor Air', info.outdoor_air);
     var ap = info.additional_props || {{}};
     Object.keys(ap).sort().forEach(function(k) {{ h += kv(k, ap[k]); }});
     inspect.innerHTML = h;
@@ -845,6 +874,38 @@ _JS = r"""
     if (e.key === 'Escape') clearSelection();
   }});
 
+  // Bulk-select a list of cids without switching levels (for "Select all" and
+  // "select every space of this type").
+  function selectMany(cids) {{
+    cids.forEach(function(cid) {{
+      if (selSet.has(cid) || !data[cid]) return;
+      selSet.add(cid);
+      lastCid = cid;
+      root.querySelectorAll('.sp[data-cid="' + cid + '"]').forEach(function(el) {{ el.classList.add('sel'); }});
+      var row = listEl.querySelector('.fp-row[data-cid="' + cid + '"]');
+      if (row) row.classList.add('sel');
+    }});
+    if (lastCid) showInspect(data[lastCid]);
+    updateSelCount();
+    if (update3d) update3d();
+  }}
+  // Every space currently shown (not hidden via the legend filters).
+  function visibleCids() {{
+    return Object.keys(data).filter(function(cid) {{
+      return !hiddenVals[getVal(data[cid], cbKey, cbProp)];
+    }});
+  }}
+  function selectAllVisible() {{ selectMany(visibleCids()); }}
+  // All spaces sharing a value under the current "Color by" (e.g. one Space Type).
+  function selectByValue(val) {{
+    selectMany(Object.keys(data).filter(function(cid) {{
+      return getVal(data[cid], cbKey, cbProp) === val;
+    }}));
+  }}
+
+  var selectAllBtn = root.querySelector('.fp-selectall-btn');
+  if (selectAllBtn) selectAllBtn.addEventListener('click', selectAllVisible);
+
   root.querySelectorAll('.sp').forEach(function(el) {{
     var cid = el.getAttribute('data-cid');
     el.addEventListener('click', function(e) {{
@@ -900,6 +961,7 @@ _JS = r"""
     if (key === 'heating_plant') return info.heating_plant || '(None)';
     if (key === 'cooling_plant') return info.cooling_plant || '(None)';
     if (key === 'construction_set') return info.construction_set || '(None)';
+    if (key === 'outdoor_air') return info.outdoor_air || '(None)';
     if (key === 'additional_props') {{
       var ap = info.additional_props || {{}};
       return ap[prop] || '(None)';
@@ -940,6 +1002,7 @@ _JS = r"""
     if (key === 'heating_plant') return 'Heating Plants';
     if (key === 'cooling_plant') return 'Cooling Plants';
     if (key === 'construction_set') return 'Construction Sets';
+    if (key === 'outdoor_air') return 'Outdoor Air';
     if (key === 'additional_props') return prop || 'Property';
     return 'Legend';
   }}
@@ -948,9 +1011,10 @@ _JS = r"""
     legendTitle.textContent = legendLabel(cbKey, cbProp);
     var body = '';
     Object.keys(colorMap).forEach(function(v) {{
-      body += '<div class="lg-item" data-val="' + esc(v) + '">'
+      body += '<div class="lg-item" data-val="' + esc(v) + '" '
+        + 'title="Click to show/hide · Double-click to select all">'
         + '<span class="sw" style="background:' + colorMap[v] + '"></span>'
-        + '<span class="nm" title="' + esc(v) + '">' + esc(v) + '</span></div>';
+        + '<span class="nm">' + esc(v) + '</span></div>';
     }});
     legendBody.innerHTML = body;
     legendBody.querySelectorAll('.lg-item').forEach(function(item) {{
@@ -958,6 +1022,10 @@ _JS = r"""
         var v = item.getAttribute('data-val');
         hiddenVals[v] = item.classList.toggle('off');
         applyColors();
+      }};
+      // Double-click selects every space of this value (bulk assign workflow).
+      item.ondblclick = function() {{
+        selectByValue(item.getAttribute('data-val'));
       }};
     }});
   }}
@@ -1003,6 +1071,7 @@ _JS = r"""
   function assignDim() {{
     if (cbKey === 'type') return 'type';
     if (cbKey === 'construction_set') return 'construction_set';
+    if (cbKey === 'outdoor_air') return 'outdoor_air';
     if (cbKey === 'additional_props') return 'additional_props';
     return null;  // zone / plants are derived, not directly assignable
   }}
@@ -1026,6 +1095,10 @@ _JS = r"""
       assignTitle.textContent = 'Assign Construction Set';
       assignSelect.style.display = ''; assignInput.style.display = 'none';
       fillSelect(meta.all_construction_sets);
+    }} else if (dim === 'outdoor_air') {{
+      assignTitle.textContent = 'Assign Outdoor Air';
+      assignSelect.style.display = ''; assignInput.style.display = 'none';
+      fillSelect(meta.all_outdoor_air);
     }} else {{
       assignTitle.textContent = 'Set "' + (cbProp || 'Property') + '"';
       assignSelect.style.display = 'none'; assignInput.style.display = '';
@@ -1053,10 +1126,12 @@ _JS = r"""
       if (!info) return;
       if (!staged[cid]) staged[cid] = {{
         type: info.type, construction_set: info.construction_set,
+        outdoor_air: info.outdoor_air,
         additional_props: Object.assign({{}}, info.additional_props || {{}})
       }};
       if (dim === 'type') info.type = value;
       else if (dim === 'construction_set') info.construction_set = value;
+      else if (dim === 'outdoor_air') info.outdoor_air = value;
       else {{
         info.additional_props = info.additional_props || {{}};
         info.additional_props[cbProp] = value;
@@ -1082,6 +1157,9 @@ _JS = r"""
       if (info.type !== snap.type) {{ ch.space_type = info.type; any = true; }}
       if (info.construction_set !== snap.construction_set) {{
         ch.construction_set = info.construction_set; any = true;
+      }}
+      if (info.outdoor_air !== snap.outdoor_air) {{
+        ch.outdoor_air = info.outdoor_air; any = true;
       }}
       var cur = info.additional_props || {{}}, old = snap.additional_props || {{}}, props = {{}};
       Object.keys(cur).forEach(function(k) {{
@@ -1121,6 +1199,7 @@ _JS = r"""
       if (!info) return;
       info.type = snap.type;
       info.construction_set = snap.construction_set;
+      info.outdoor_air = snap.outdoor_air;
       info.additional_props = snap.additional_props;
     }});
     staged = {{}};
@@ -1572,6 +1651,7 @@ class FloorPlan2D:
                 "heating_plant": sp.heating_plant,
                 "cooling_plant": sp.cooling_plant,
                 "construction_set": sp.construction_set,
+                "outdoor_air": sp.outdoor_air,
                 "additional_props": sp.additional_props,
             }
             parts: list[str] = []
@@ -1659,6 +1739,7 @@ class FloorPlan2D:
                 "additional_prop_names": m.additional_prop_names,
                 "all_space_types": m.all_space_types,
                 "all_construction_sets": m.all_construction_sets,
+                "all_outdoor_air": m.all_outdoor_air,
                 "viewer_id": wid,
                 "assignable": self.os_model is not None,
             },
@@ -1696,6 +1777,7 @@ class FloorPlan2D:
         <option value="heating_plant">Heating Plant</option>
         <option value="cooling_plant">Cooling Plant</option>
         <option value="construction_set">Construction Set</option>
+        <option value="outdoor_air">Outdoor Air</option>
         <option value="additional_props">Additional Property</option>
         <option value="zone">Thermal Zone</option>
       </select>
@@ -1706,6 +1788,7 @@ class FloorPlan2D:
       <button data-z="out" title="Zoom out">−</button><button data-z="fit" title="Fit view">Fit</button><button data-z="in" title="Zoom in">+</button>
     </span>
     <span class="fp-sel-badge"></span>
+    <button class="fp-selectall-btn" title="Select every visible space (use the legend to hide types first)">Select all</button>
     <button class="fp-copy-btn" disabled title="Select spaces to copy code">&lt;/&gt;</button>
   </div>
   <div class="fp-body">

@@ -32,6 +32,24 @@ class Standards(Enum):
         return self.value[1]
 
 
+class VentilationStandard(Enum):
+    """An ASHRAE 62.1 edition backing a ventilation-rate catalog."""
+
+    ASHRAE_62_1_1999 = "1999"
+    ASHRAE_62_1_2004 = "2004"
+    ASHRAE_62_1_2007 = "2007"
+    ASHRAE_62_1_2010 = "2010"
+    ASHRAE_62_1_2013 = "2013"
+    ASHRAE_62_1_2016 = "2016"
+    ASHRAE_62_1_2019 = "2019"
+    ASHRAE_62_1_2022 = "2022"
+
+    @property
+    def year(self) -> str:
+        """The edition year (e.g. ``"2019"``)."""
+        return self.value
+
+
 def _identifier(token: str) -> str:
     """Turn a slug into a valid uppercase enum member name."""
     name = token.upper()
@@ -82,8 +100,29 @@ def _build_schedule_templates() -> type[Enum]:
     return Enum("ScheduleTemplates", members)
 
 
+def _build_ventilation_templates() -> type[Enum]:
+    """Union of every ASHRAE 62.1 (primary, secondary) space type across years.
+
+    A member's value is the ``(primary, secondary)`` pair; the loader matches it
+    against the chosen :class:`VentilationStandard` year's rows at call time,
+    falling back to the (edition-stable) secondary name when a primary category
+    was renamed between editions.
+    """
+    members: dict[str, tuple[str, str]] = {}
+    for year in _db.VENTILATION_YEARS:
+        try:
+            records = _db.ventilation_records(year)
+        except Exception:
+            continue
+        for rec in records:
+            member = _identifier(_db.slugify(rec.name))
+            members.setdefault(member, (rec.primary, rec.secondary))
+    return Enum("VentilationTemplate", members)
+
+
 SpaceTemplates = _build_space_templates()
 ScheduleTemplates = _build_schedule_templates()
+VentilationTemplate = _build_ventilation_templates()
 
 
 def _necb_group(cls, letter: str) -> list:

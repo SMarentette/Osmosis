@@ -69,7 +69,14 @@ from .air_loop_hvac_dedicated_outdoor_air_system import (
     AirLoopHVACDedicatedOutdoorAirSystem,
 )
 from .schedules import create_daily_schedule, create_ruleset_schedule
-from .standards import Standards, SpaceTemplates, ScheduleTemplates
+from .standards import (
+    Standards,
+    SpaceTemplates,
+    ScheduleTemplates,
+    VentilationStandard,
+    VentilationTemplate,
+)
+from .infiltration import InfiltrationStandard
 
 # ---- Type namespace on OsmObject -------------------------------------------
 # Allows readable type references in collect_by_name and get_by_name:
@@ -152,6 +159,9 @@ __all__ = [
     "Standards",
     "SpaceTemplates",
     "ScheduleTemplates",
+    "VentilationStandard",
+    "VentilationTemplate",
+    "InfiltrationStandard",
     "wrap",
     "wrap_collection",
     "register_custom_wrapper",

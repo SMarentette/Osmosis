@@ -83,6 +83,27 @@ class _DaySchedule:
     units: str | None = None
 
 
+@dataclass(frozen=True)
+class VentilationRecord:
+    """An ASHRAE 62.1 ventilation rate for one (primary, secondary) space type.
+
+    Rates are in the database's native imperial units; the loader converts to
+    SI before calling the SDK.
+    """
+
+    year: str
+    primary: str
+    secondary: str
+    rate_per_person_cfm: float | None = None
+    rate_per_area: float | None = None
+    rate_per_area_unit: str | None = None   # "cfm/ft2" or "cfm/room"
+    occupancy_per_1000ft2: float | None = None
+
+    @property
+    def name(self) -> str:
+        return f"{self.primary} - {self.secondary}"
+
+
 # --------------------------------------------------------------------------- #
 # NECB space types
 # --------------------------------------------------------------------------- #
@@ -324,3 +345,36 @@ def schedule_days(source: str, name: str) -> list[_DaySchedule]:
     if source == "NECB":
         return necb_schedule_days(name)
     return ashrae_schedule_days(name)
+
+
+# --------------------------------------------------------------------------- #
+# ASHRAE 62.1 ventilation
+# --------------------------------------------------------------------------- #
+VENTILATION_YEARS = ("1999", "2004", "2007", "2010", "2013", "2016", "2019", "2022")
+
+
+@functools.lru_cache(maxsize=None)
+def ventilation_records(year: str) -> tuple[VentilationRecord, ...]:
+    table = f"level_3_ventilation_62_1_{year}"
+    with _connect(ASHRAE_DB) as conn:
+        rows = conn.execute(
+            f"SELECT ventilation_primary_space_type, "
+            f"ventilation_secondary_space_type, ventilation_rate_occupant, "
+            f"ventilation_rate_area, ventilation_rate_area_unit, "
+            f"occupancy_per_area "
+            f"FROM {table} ORDER BY LOWER(ventilation_primary_space_type), "
+            f"LOWER(ventilation_secondary_space_type)"
+        ).fetchall()
+    return tuple(
+        VentilationRecord(
+            year=year,
+            primary=r["ventilation_primary_space_type"],
+            secondary=r["ventilation_secondary_space_type"],
+            rate_per_person_cfm=r["ventilation_rate_occupant"],
+            rate_per_area=r["ventilation_rate_area"],
+            rate_per_area_unit=(r["ventilation_rate_area_unit"] or "").strip()
+            or None,
+            occupancy_per_1000ft2=r["occupancy_per_area"],
+        )
+        for r in rows
+    )

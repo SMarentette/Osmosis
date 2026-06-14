@@ -22,8 +22,9 @@ from .electric_equipment import ElectricEquipment
 if TYPE_CHECKING:
     from .plant_loop import PlantLoop
     from ._diagram_gallery import DiagramCollection
-    from .standards.enums import Standards
+    from .standards.enums import Standards, VentilationStandard
     from .construction_set import DefaultConstructionSet
+    from .infiltration import InfiltrationStandard
 
 
 class Model(OsmObject):
@@ -205,6 +206,29 @@ class Model(OsmObject):
             schedule_set=schedule_set,
         )
 
+    def load_ventilation_template(
+        self,
+        standard: "VentilationStandard",
+        template,
+        *,
+        name: str | None = None,
+    ):
+        """Create a DesignSpecificationOutdoorAir from an ASHRAE 62.1 rate.
+
+        Args:
+            standard: A ``VentilationStandard`` member (the 62.1 edition).
+            template: A ``VentilationTemplate`` member or a
+                ``"Primary - Secondary"`` name/slug.
+            name: Name for the spec; defaults to the catalog name.
+
+        Returns:
+            The created ``DesignSpecificationOutdoorAir`` (wrapped). Assign it
+            with ``space.outdoor_air_definition = spec``.
+        """
+        from .standards.loader import load_ventilation_template
+
+        return load_ventilation_template(self, standard, template, name=name)
+
     def create_schedule_set(
         self,
         name: str,
@@ -267,6 +291,33 @@ class Model(OsmObject):
             window_u_value_ip=window_u_value_ip,
             window_shgc=window_shgc,
             name=name,
+        )
+
+    def set_infiltration_standard(
+        self,
+        standard: "InfiltrationStandard",
+        *,
+        include_roofs: bool | None = None,
+        ground_floor: str | None = None,
+    ) -> dict:
+        """Apply an infiltration standard's air-leakage rate to every space.
+
+        Sets a ``SpaceInfiltrationDesignFlowRate`` on each space (replacing any
+        existing infiltration) and returns a summary dict with the resolved
+        rates (``IAWG``, ``I75``), envelope area ``S``, above-grade area ``A``,
+        the OpenStudio design rate/method, and a per-space breakdown.
+
+        Args:
+            standard: An ``InfiltrationStandard`` member.
+            include_roofs: Override whether roofs count toward the leakage area;
+                defaults to the standard's value.
+            ground_floor: Building-story name to treat as the ground floor;
+                auto-detected when omitted.
+        """
+        from .infiltration import set_infiltration_standard
+
+        return set_infiltration_standard(
+            self, standard, include_roofs=include_roofs, ground_floor=ground_floor
         )
 
     def add_people(

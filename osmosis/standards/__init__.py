@@ -24,13 +24,26 @@ notebook).
 """
 from __future__ import annotations
 
-from .enums import Standards, SpaceTemplates, ScheduleTemplates
-from .loader import load_space_template, create_schedule_set
+from .enums import (
+    Standards,
+    SpaceTemplates,
+    ScheduleTemplates,
+    VentilationStandard,
+    VentilationTemplate,
+)
+from .loader import (
+    load_space_template,
+    create_schedule_set,
+    load_ventilation_template,
+)
 
 __all__ = [
     "Standards",
     "SpaceTemplates",
     "ScheduleTemplates",
+    "VentilationStandard",
+    "VentilationTemplate",
     "load_space_template",
     "create_schedule_set",
+    "load_ventilation_template",
 ]

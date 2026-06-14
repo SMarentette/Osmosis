@@ -1,5 +1,12 @@
 import osmosis as osmo
-from osmosis import Standards, SpaceTemplates, ScheduleTemplates
+from osmosis import (
+    Standards,
+    SpaceTemplates,
+    ScheduleTemplates,
+    VentilationStandard,
+    VentilationTemplate,
+)
+from osmosis.convert import Convert
 
 
 def test_enums_generated_from_databases():
@@ -30,6 +37,29 @@ def test_load_necb_space_template_builds_loads():
     assert abs(lpd - 5.5) < 0.05
     assert len(raw.people()) == 1
     assert len(raw.electricEquipment()) == 1
+
+
+def test_necb_dhw_load_stored_as_additional_property():
+    model = osmo.Model.new()
+    st = model.load_space_template(
+        Standards.NECB_2020, SpaceTemplates.STORAGE_ROOM_5_M2_100_M2
+    )
+    # NECB dhw_w_per_occ for this template is 300 W/person
+    assert st.dhw_load == 300.0
+    assert "dhw_w_per_person" in st.additional_properties
+    # represented as metadata, not a HotWaterEquipment load object
+    assert len(model.raw.getHotWaterEquipments()) == 0
+
+    st.dhw_load = None
+    assert st.dhw_load is None
+
+
+def test_dhw_load_setter_and_getter_standalone():
+    model = osmo.Model.new()
+    st = model.add_space_type(name="Custom")
+    assert st.dhw_load is None
+    st.dhw_load = 42.0
+    assert st.dhw_load == 42.0
 
 
 def test_sb10_overrides_lighting_for_necb():
@@ -152,6 +182,57 @@ def test_load_space_template_list_and_schedule_set():
     )
     assert not isinstance(one, list)
     assert one.raw.defaultScheduleSet().get().name().get() == "NECB A"
+
+
+def test_ventilation_standard_enum_years():
+    years = [s.year for s in VentilationStandard]
+    assert years == ["1999", "2004", "2007", "2010", "2013", "2016", "2019", "2022"]
+    assert VentilationStandard.ASHRAE_62_1_2019.year == "2019"
+
+
+def test_ventilation_templates_generated():
+    assert len(list(VentilationTemplate)) > 100
+    assert hasattr(VentilationTemplate, "OFFICES_OFFICE_SPACE")
+
+
+def test_load_ventilation_template_builds_dsoa():
+    model = osmo.Model.new()
+    spec = model.load_ventilation_template(
+        VentilationStandard.ASHRAE_62_1_2019,
+        VentilationTemplate.OFFICES_OFFICE_SPACE,
+    )
+    raw = spec.raw
+    assert raw.outdoorAirMethod() == "Sum"
+    # ASHRAE 62.1 office: 5 cfm/person, 0.06 cfm/ft2
+    expected_person = 5.0 * Convert.CFM_TO_M3_PER_SECOND
+    expected_area = 0.06 * Convert.CFM_FT2_TO_M3_S_M2
+    assert abs(raw.outdoorAirFlowperPerson() - expected_person) < 1e-6
+    assert abs(raw.outdoorAirFlowperFloorArea() - expected_area) < 1e-6
+
+
+def test_load_ventilation_template_accepts_string_and_assigns_to_space():
+    model = osmo.Model.new()
+    spec = model.load_ventilation_template(
+        VentilationStandard.ASHRAE_62_1_2022, "Offices - Office space"
+    )
+    space = model.add_space_type(name="Office")  # SpaceType accepts a DSOA too
+    # assignment via the Space wrapper API is exercised through a real space
+    import openstudio
+    sp = osmo.Space(openstudio.model.Space(model.raw))
+    sp.outdoor_air_definition = spec
+    assert sp.outdoor_air_definition is not None
+
+
+def test_load_ventilation_template_unknown_raises():
+    model = osmo.Model.new()
+    try:
+        model.load_ventilation_template(
+            VentilationStandard.ASHRAE_62_1_2019, "no such space"
+        )
+    except KeyError as exc:
+        assert "No ventilation template" in str(exc)
+    else:
+        raise AssertionError("expected KeyError")
 
 
 def test_schedules_are_reused_by_name():

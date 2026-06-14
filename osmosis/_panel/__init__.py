@@ -83,6 +83,8 @@ class PanelApp:
         self.unit_toggle = None
         self.jump_btn = None
         self.back_btn = None
+        self.copy_btn = None
+        self.copy_buffer = None
         self.save_btn = None
         self.revert_btn = None
         self.delete_btn = None
@@ -150,6 +152,30 @@ class PanelApp:
         )
         self.jump_btn.on_click(self._do_jump)
 
+        # Hidden buffer holding the grid as TSV; the Copy button copies it to
+        # the clipboard in the browser (Python can't reach the clipboard).
+        self.copy_buffer = pn.widgets.TextAreaInput(visible=False, height=0, width=0)
+        self.copy_btn = pn.widgets.Button(
+            name="Copy", button_type="light", width=80, align="center",
+        )
+        self.copy_btn.on_click(self._on_copy)
+        self.copy_btn.js_on_click(
+            args={"buf": self.copy_buffer},
+            code="""
+            const text = buf.value;
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(text);
+            } else {
+                const ta = document.createElement('textarea');
+                ta.value = text;
+                ta.style.position = 'fixed';
+                document.body.appendChild(ta);
+                ta.focus(); ta.select();
+                try { document.execCommand('copy'); } finally { document.body.removeChild(ta); }
+            }
+            """,
+        )
+
         self.save_btn = pn.widgets.Button(name="Save .osm", button_type="primary")
         self.revert_btn = pn.widgets.Button(name="Revert")
         self.delete_btn = pn.widgets.Button(name="Delete selected", button_type="danger")
@@ -181,6 +207,7 @@ class PanelApp:
             self.back_btn,
             self.jump_btn,
             pn.Spacer(sizing_mode="stretch_width"),
+            self.copy_btn,
             self.save_btn,
             self.revert_btn,
             self.delete_btn,
@@ -198,9 +225,10 @@ class PanelApp:
         # in place leaves the frontend holding stale model refs → crashes).
         self._table_slot = 2
         self._content_col = pn.Column(
-            toolbar, self._status_bar, self.table, self.detail,
+            toolbar, self._status_bar, self.table, self.detail, self.copy_buffer,
             sizing_mode="stretch_width",
         )
+        self._refresh_copy_buffer()
         return pn.Row(
             self._sidebar_col,
             self._content_col,
@@ -253,6 +281,7 @@ class PanelApp:
         self.table = table
         if self._content_col is not None:
             self._content_col[self._table_slot] = table
+        self._refresh_copy_buffer()
 
     # ------------------------------------------------------------------
     # Click → detail pane + jump-to-reference
@@ -462,6 +491,46 @@ class PanelApp:
             self.status.object = ""
         if self._status_bar is not None:
             self._status_bar.visible = False
+
+    # ------------------------------------------------------------------
+    # Copy to clipboard (Excel-pasteable TSV)
+    # ------------------------------------------------------------------
+
+    def _visible_columns(self) -> list[str]:
+        """Grid columns in display order, excluding the hidden key/handle cols."""
+        if self.table is None:
+            return []
+        hidden = {"object_id", "field_0"}
+        return [c for c in self.table.value.columns if c not in hidden]
+
+    def _build_tsv(self) -> str:
+        """Serialize the current grid as tab-separated values with a header row."""
+        if self.table is None:
+            return ""
+        df = self.table.value
+        cols = self._visible_columns()
+        titles = self.columns.get("titles", {})
+
+        def clean(v) -> str:
+            s = "" if v is None else str(v)
+            return s.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+
+        header = "\t".join(clean(titles.get(c, c)) for c in cols)
+        lines = [header]
+        for _, row in df.iterrows():
+            lines.append("\t".join(clean(row[c]) for c in cols))
+        return "\n".join(lines)
+
+    def _refresh_copy_buffer(self):
+        if self.copy_buffer is not None:
+            self.copy_buffer.value = self._build_tsv()
+
+    def _on_copy(self, *_):
+        # Ensure the buffer is current, then let the button's JS do the copy.
+        self._refresh_copy_buffer()
+        nrows = len(self.table.value) if self.table is not None else 0
+        self._toast(f"Copied {nrows} rows to clipboard — paste into Excel.",
+                    alert_type="success")
 
     def _revert_cell(self, irow: int, col: str, old):
         self._patch_cells(col, [(irow, old)])

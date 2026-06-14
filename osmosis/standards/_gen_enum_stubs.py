@@ -12,7 +12,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .enums import ScheduleTemplates, SpaceTemplates, Standards
+from .enums import (
+    ScheduleTemplates,
+    SpaceTemplates,
+    Standards,
+    VentilationStandard,
+    VentilationTemplate,
+)
 
 _STUB_PATH = Path(__file__).resolve().parent / "enums.pyi"
 
@@ -56,6 +62,17 @@ def build_stub() -> str:
         '    def necb_group(cls, letter: str) -> list["ScheduleTemplates"]: ...'
     )
     parts.append("")
+    parts.append("")
+    parts.append("class VentilationStandard(Enum):")
+    parts.extend(_member_lines(VentilationStandard))
+    parts.append("")
+    parts.append("    @property")
+    parts.append("    def year(self) -> str: ...")
+    parts.append("")
+    parts.append("")
+    parts.append("class VentilationTemplate(Enum):")
+    parts.extend(_member_lines(VentilationTemplate))
+    parts.append("")
     return "\n".join(parts)
 
 
@@ -63,7 +80,8 @@ def main() -> None:
     _STUB_PATH.write_text(build_stub(), encoding="utf-8")
     print(f"Wrote {_STUB_PATH} "
           f"({len(list(SpaceTemplates))} space types, "
-          f"{len(list(ScheduleTemplates))} schedules)")
+          f"{len(list(ScheduleTemplates))} schedules, "
+          f"{len(list(VentilationTemplate))} ventilation templates)")
 
 
 if __name__ == "__main__":

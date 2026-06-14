@@ -15,6 +15,13 @@ class WriteBack:
         col = event.column
         if not col.startswith("field_"):
             return
+
+        # Excel-style paste: a multi-line value dropped into one cell fills the
+        # column downward, one line per row, until rows or lines run out.
+        if isinstance(event.value, str) and ("\n" in event.value or "\r" in event.value):
+            self._paste_down(event)
+            return
+
         field_index = int(col.removeprefix("field_"))
         df = self.app.table.value       # unfiltered; event.row is iloc-safe
         targets = self._fan_out(event.row)
@@ -23,28 +30,11 @@ class WriteBack:
         mirror_rows: list[int] = []     # fanned-out rows that succeeded
 
         for irow in targets:
-            handle = df.iat[irow, df.columns.get_loc("object_id")]
-            try:
-                value = self._to_si(event.value, col)
-                value = self._resolve_reference(col, value)
-                value = "" if value is None else str(value)
-            except Exception as exc:    # conversion / resolution problem
-                errors.append(self._row_label(irow, df) + f": {exc}")
+            ok, err, _ = self._set_cell(irow, col, field_index, event.value, df)
+            if not ok:
+                errors.append(self._row_label(irow, df) + f": {err}")
                 self.app._revert_cell(irow, col, event.old)
                 continue
-
-            if self.app.live:
-                ok, reason = self._apply(handle, field_index, value, col)
-                if not ok:
-                    errors.append(self._row_label(irow, df) + f": {reason}")
-                    self.app._revert_cell(irow, col, event.old)
-                    continue
-
-            self.app.pending[(handle, field_index)] = value
-            # Keep the cached SI frame in sync so a type round-trip preserves
-            # the edit. Reference cells display the name; others the SI value.
-            si_display = event.value if col in self.app.columns.get("ref_options", {}) else value
-            self.app.reader.set_cached_value(self.app.current_type, handle, col, si_display)
             if irow != event.row:
                 mirror_rows.append(irow)
 
@@ -52,6 +42,68 @@ class WriteBack:
         if mirror_rows:
             self.app._patch_cells(col, [(r, event.value) for r in mirror_rows])
 
+        self._report(errors)
+
+    def _paste_down(self, event):
+        col = event.column
+        field_index = int(col.removeprefix("field_"))
+        df = self.app.table.value
+
+        text = event.value.replace("\r\n", "\n").replace("\r", "\n")
+        lines = text.split("\n")
+        if lines and lines[-1] == "":      # Excel appends a trailing newline
+            lines = lines[:-1]
+
+        start = event.row
+        errors: list[str] = []
+        patches: list[tuple[int, object]] = []
+
+        for offset, raw in enumerate(lines):
+            irow = start + offset
+            if irow >= len(df):
+                break
+            cell = raw.split("\t")[0]      # single-column fill; ignore stray cols
+            ok, err, display = self._set_cell(irow, col, field_index, cell, df)
+            if ok:
+                patches.append((irow, display))
+            else:
+                errors.append(self._row_label(irow, df) + f": {err}")
+                # Revert: row 0 to its pre-paste value; others keep current.
+                old = event.old if irow == start else df.iat[irow, df.columns.get_loc(col)]
+                patches.append((irow, old))
+
+        self.app._patch_cells(col, patches)
+        self._report(errors)
+
+    def _set_cell(self, irow, col, field_index, raw, df):
+        """Write one cell through the SDK. Returns (ok, error_or_None, display).
+
+        ``raw`` is the value as shown to the user (display units). It is what
+        the grid keeps; the model is always written the SI value. The SI base
+        frame is cached so a unit/type round-trip stays correct.
+        """
+        handle = df.iat[irow, df.columns.get_loc("object_id")]
+        try:
+            value = self._to_si(raw, col)
+            value = self._resolve_reference(col, value)
+            value = "" if value is None else str(value)
+        except Exception as exc:
+            return False, str(exc), None
+
+        if self.app.live:
+            ok, reason = self._apply(handle, field_index, value, col)
+            if not ok:
+                return False, reason, None
+
+        self.app.pending[(handle, field_index)] = value
+        is_ref = col in self.app.columns.get("ref_options", {})
+        cache_val = raw if is_ref else value   # SI base for numeric round-trips
+        self.app.reader.set_cached_value(self.app.current_type, handle, col, cache_val)
+        return True, None, raw
+
+    def _report(self, errors: list[str]):
+        # Keep the clipboard buffer in sync with the freshly edited grid.
+        self.app._refresh_copy_buffer()
         if errors:
             n = len(errors)
             head = errors[0] if n == 1 else f"{n} edits rejected"
