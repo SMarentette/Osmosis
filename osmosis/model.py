@@ -22,7 +22,7 @@ from .electric_equipment import ElectricEquipment
 if TYPE_CHECKING:
     from .plant_loop import PlantLoop
     from ._diagram_gallery import DiagramCollection
-    from .standards.enums import Standards, VentilationStandard
+    from .standards.templates import SpaceTemplate, VentilationTemplate
     from .construction_set import DefaultConstructionSet
     from .infiltration import InfiltrationStandard
 
@@ -166,27 +166,27 @@ class Model(OsmObject):
             numeric_type=numeric_type,
         )
 
-    def load_space_template(
+    def load_space_templates(
         self,
-        standard: "Standards",
-        template=None,
+        templates: "SpaceTemplate | list[SpaceTemplate]",
         *,
-        templates=None,
+        display_names=None,
         sb_10: bool = False,
         name: str | None = None,
         schedule_set: DefaultScheduleSet | None = None,
     ) -> "SpaceType | list[SpaceType]":
-        """Create one or more SpaceTypes pre-loaded from a standards catalog.
+        """Create one or more SpaceTypes from standard-scoped space templates.
 
         Args:
-            standard: A ``Standards`` member (selects database + version).
-            template: A ``SpaceTemplates`` member, name/slug, or a list of them.
-                ``templates`` is accepted as an alias.
-            templates: Alias for ``template`` (reads better with a list).
+            templates: A ``SpaceTemplate`` (e.g.
+                ``SpaceTemplateStandards.NECB_2020.DWELLING_UNIT``) or a list of
+                them. Each template carries its own standard.
+            display_names: Optional name(s) for the created SpaceType(s) — a
+                single string or a list parallel to ``templates``. Omit to name
+                each after its catalog template.
             sb_10: NECB only — override lighting power density from the SB-10
                 table when a fuzzy match scores above threshold.
-            name: Name for the new SpaceType; defaults to the catalog name.
-                Ignored when building a list.
+            name: Convenience alias for ``display_names`` for a single template.
             schedule_set: A ``DefaultScheduleSet`` to set as each new
                 SpaceType's default schedule set.
 
@@ -194,40 +194,51 @@ class Model(OsmObject):
             The created ``SpaceType``, or a list when a list of templates was
             supplied.
         """
-        from .standards.loader import load_space_template
+        from .standards.loader import load_space_templates
 
-        return load_space_template(
+        return load_space_templates(
             self,
-            standard,
-            template,
-            templates=templates,
+            templates,
+            display_names=display_names,
             sb_10=sb_10,
             name=name,
             schedule_set=schedule_set,
         )
 
-    def load_ventilation_template(
+    # Singular alias (accepts one template or a list).
+    load_space_template = load_space_templates
+
+    def load_ventilation_templates(
         self,
-        standard: "VentilationStandard",
-        template,
+        templates: "VentilationTemplate | list[VentilationTemplate]",
         *,
+        display_names=None,
         name: str | None = None,
     ):
-        """Create a DesignSpecificationOutdoorAir from an ASHRAE 62.1 rate.
+        """Create DesignSpecificationOutdoorAir spec(s) from ASHRAE 62.1 rates.
 
         Args:
-            standard: A ``VentilationStandard`` member (the 62.1 edition).
-            template: A ``VentilationTemplate`` member or a
-                ``"Primary - Secondary"`` name/slug.
-            name: Name for the spec; defaults to the catalog name.
+            templates: A ``VentilationTemplate`` (e.g.
+                ``VentilationStandard.ASHRAE_62_1_2019.OFFICES_OFFICE_SPACE``)
+                or a list of them. Each template carries its own 62.1 edition.
+            display_names: Optional name(s) for the created spec(s) — a single
+                string or a list parallel to ``templates``. Omit to name each
+                after its catalog template.
+            name: Convenience alias for ``display_names`` for a single template.
 
         Returns:
-            The created ``DesignSpecificationOutdoorAir`` (wrapped). Assign it
-            with ``space.outdoor_air_definition = spec``.
+            The created ``DesignSpecificationOutdoorAir``, or a list when a list
+            of templates was supplied. Assign one with
+            ``space.outdoor_air_definition = spec``.
         """
-        from .standards.loader import load_ventilation_template
+        from .standards.loader import load_ventilation_templates
 
-        return load_ventilation_template(self, standard, template, name=name)
+        return load_ventilation_templates(
+            self, templates, display_names=display_names, name=name
+        )
+
+    # Singular alias (accepts one template or a list).
+    load_ventilation_template = load_ventilation_templates
 
     def create_schedule_set(
         self,

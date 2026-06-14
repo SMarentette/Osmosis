@@ -7,13 +7,8 @@ import openstudio
 
 from ..convert import Convert
 from . import _db, _sb10
-from .enums import (
-    ScheduleTemplates,
-    SpaceTemplates,
-    Standards,
-    VentilationStandard,
-    VentilationTemplate,
-)
+from .enums import ScheduleTemplates
+from .templates import SpaceTemplate, VentilationTemplate
 
 if TYPE_CHECKING:
     from ..model import Model
@@ -35,55 +30,56 @@ _CATEGORY_SLOT = {
 
 
 # --------------------------------------------------------------------------- #
+# Display-name normalization (shared by both loaders)
+# --------------------------------------------------------------------------- #
+def _normalize_names(display_names, name, count: int, is_single: bool) -> list:
+    """Resolve per-item override names (or ``None`` to use the catalog name)."""
+    if display_names is None:
+        if name is not None and count == 1:
+            return [name]
+        return [None] * count
+    if isinstance(display_names, str):
+        display_names = [display_names]
+    else:
+        display_names = list(display_names)
+    if len(display_names) != count:
+        raise ValueError(
+            f"display_names has {len(display_names)} entries but "
+            f"{count} template(s) were given; lengths must match."
+        )
+    return display_names
+
+
+# --------------------------------------------------------------------------- #
 # Space templates
 # --------------------------------------------------------------------------- #
-def _resolve_space_record(standard: Standards, template) -> _db.SpaceRecord:
-    slug = (
-        template.value
-        if isinstance(template, SpaceTemplates)
-        else _db.slugify(str(template))
-    )
-    records = _db.space_records(standard.source, standard.version)
-    index = {_db.slugify(rec.name): rec for rec in records}
-    rec = index.get(slug)
-    if rec is None:
-        hint = ", ".join(sorted(index)[:8])
-        raise KeyError(
-            f"No space type matching {slug!r} in {standard.name}. "
-            f"Available slugs include: {hint}, ..."
-        )
-    return rec
-
-
-def load_space_template(
+def load_space_templates(
     model: "Model",
-    standard: Standards,
-    template=None,
+    templates,
     *,
-    templates=None,
+    display_names=None,
     sb_10: bool = False,
     name: str | None = None,
     schedule_set: "DefaultScheduleSet | None" = None,
 ) -> "SpaceType | list[SpaceType]":
-    """Create one or more SpaceTypes pre-loaded from a standards catalog.
+    """Create one or more SpaceTypes from standard-scoped space templates.
 
     Builds People, Lights, ElectricEquipment (and, where the catalog provides
-    them, GasEquipment and service-hot-water) loads from the catalog's power
-    densities and attaches them to a new SpaceType.  A ``schedule_set`` may be
-    attached as the SpaceType's default; otherwise schedules are left to
-    :func:`create_schedule_set`.
+    them, GasEquipment and service-hot-water) loads from each template's power
+    densities and attaches them to a new SpaceType.
 
     Args:
         model: Target Osmosis model.
-        standard: A :class:`Standards` member (selects DB + version).
-        template: A :class:`SpaceTemplates` member or a space-type name/slug.
-            May also be a list to build several space types that share a
-            ``schedule_set``.  ``templates`` is accepted as an alias.
-        templates: Alias for ``template`` (often reads better with a list).
+        templates: A :class:`~osmosis.standards.templates.SpaceTemplate`
+            (e.g. ``SpaceTemplateStandards.NECB_2020.DWELLING_UNIT``) or a list
+            of them. Each template carries its own standard.
+        display_names: Optional name(s) for the created SpaceType(s) — a single
+            string or a list parallel to ``templates``. When omitted, each
+            SpaceType is named after its catalog template.
         sb_10: NECB only — override lighting power density with the SB-10 table
-            when a fuzzy match scores above threshold.  Ignored for ASHRAE.
-        name: Name for the new SpaceType; defaults to the catalog name. Ignored
-            when building a list (catalog names are used instead).
+            when a fuzzy match scores above threshold. Ignored for ASHRAE.
+        name: Convenience alias for ``display_names`` when loading a single
+            template.
         schedule_set: A :class:`~osmosis.DefaultScheduleSet` to set as each new
             SpaceType's default schedule set.
 
@@ -91,37 +87,37 @@ def load_space_template(
         The created :class:`~osmosis.SpaceType`, or a list of them when a list
         of templates was supplied.
     """
-    items = templates if templates is not None else template
-    if items is None:
-        raise TypeError("load_space_template requires a template or templates")
+    if templates is None:
+        raise TypeError("load_space_templates requires a template or templates")
 
-    is_single = isinstance(items, (str, SpaceTemplates))
-    sequence = [items] if is_single else list(items)
+    is_single = isinstance(templates, SpaceTemplate)
+    sequence = [templates] if is_single else list(templates)
+    names = _normalize_names(display_names, name, len(sequence), is_single)
 
     built = [
         _build_space_type(
-            model,
-            standard,
-            tmpl,
-            sb_10=sb_10,
-            name=name if is_single else None,
-            schedule_set=schedule_set,
+            model, tmpl, sb_10=sb_10, name=names[i], schedule_set=schedule_set
         )
-        for tmpl in sequence
+        for i, tmpl in enumerate(sequence)
     ]
     return built[0] if is_single else built
 
 
 def _build_space_type(
     model: "Model",
-    standard: Standards,
-    template,
+    template: SpaceTemplate,
     *,
     sb_10: bool,
     name: str | None,
     schedule_set: "DefaultScheduleSet | None",
 ) -> "SpaceType":
-    rec = _resolve_space_record(standard, template)
+    if not isinstance(template, SpaceTemplate):
+        raise TypeError(
+            "load_space_templates expects SpaceTemplate values, e.g. "
+            "SpaceTemplateStandards.NECB_2020.DWELLING_UNIT; "
+            f"got {type(template).__name__}."
+        )
+    rec = template.record
     raw_model = model.raw
     st = model.add_space_type(name=name or rec.name)
     raw_st = st.raw
@@ -197,61 +193,63 @@ def _build_space_type(
 # --------------------------------------------------------------------------- #
 # Ventilation templates (ASHRAE 62.1)
 # --------------------------------------------------------------------------- #
-def load_ventilation_template(
+def load_ventilation_templates(
     model: "Model",
-    standard: VentilationStandard,
-    template,
+    templates,
     *,
+    display_names=None,
     name: str | None = None,
 ):
-    """Create a DesignSpecificationOutdoorAir from an ASHRAE 62.1 rate.
+    """Create DesignSpecificationOutdoorAir spec(s) from ASHRAE 62.1 rates.
 
     Builds an outdoor-air spec with the per-person and per-area ventilation
-    rates for the chosen edition and space type, using the ``Sum`` method (the
-    62.1 breathing-zone combination).  Assign the result to a Space or SpaceType
-    via ``space.outdoor_air_definition = spec``.
+    rates for each template's edition and space type, using the ``Sum`` method
+    (the 62.1 breathing-zone combination). Assign the result to a Space or
+    SpaceType via ``space.outdoor_air_definition = spec``.
 
     Args:
         model: Target model.
-        standard: A :class:`VentilationStandard` member (the 62.1 edition).
-        template: A :class:`VentilationTemplate` member or a
-            ``"Primary - Secondary"`` name/slug.
-        name: Name for the spec; defaults to the catalog name.
+        templates: A :class:`~osmosis.standards.templates.VentilationTemplate`
+            (e.g. ``VentilationStandard.ASHRAE_62_1_2019.OFFICES_OFFICE_SPACE``)
+            or a list of them. Each template carries its own 62.1 edition.
+        display_names: Optional name(s) for the created spec(s) — a single
+            string or a list parallel to ``templates``. When omitted, each spec
+            is named after its catalog template.
+        name: Convenience alias for ``display_names`` when loading a single
+            template.
 
     Returns:
-        The created ``DesignSpecificationOutdoorAir`` (wrapped).
+        The created ``DesignSpecificationOutdoorAir``, or a list of them when a
+        list of templates was supplied.
     """
-    if isinstance(template, VentilationTemplate):
-        primary, secondary = template.value
-    else:  # "Primary - Secondary" or just a secondary room name
-        text = str(template)
-        primary, _, secondary = text.partition(" - ")
-        if not secondary:
-            primary, secondary = "", text
-
-    records = _db.ventilation_records(standard.year)
-    by_full = {_db.slugify(rec.name): rec for rec in records}
-    rec = by_full.get(_db.slugify(f"{primary} - {secondary}"))
-    if rec is None:
-        # Primary category names drift across editions; the secondary room
-        # type is stable, so fall back to it when it identifies one row.
-        sec_slug = _db.slugify(secondary)
-        matches = [r for r in records if _db.slugify(r.secondary) == sec_slug]
-        if len(matches) == 1:
-            rec = matches[0]
-        elif len(matches) > 1:
-            options = ", ".join(sorted(m.primary for m in matches))
-            raise KeyError(
-                f"{secondary!r} is ambiguous in ASHRAE 62.1-{standard.year}; "
-                f"it appears under: {options}. Pass a more specific template."
-            )
-    if rec is None:
-        hint = ", ".join(sorted(by_full)[:6])
-        raise KeyError(
-            f"No ventilation template matching "
-            f"{_db.slugify(f'{primary} - {secondary}')!r} in "
-            f"ASHRAE 62.1-{standard.year}. Available include: {hint}, ..."
+    if templates is None:
+        raise TypeError(
+            "load_ventilation_templates requires a template or templates"
         )
+
+    is_single = isinstance(templates, VentilationTemplate)
+    sequence = [templates] if is_single else list(templates)
+    names = _normalize_names(display_names, name, len(sequence), is_single)
+    built = [
+        _build_ventilation_spec(model, tmpl, name=names[i])
+        for i, tmpl in enumerate(sequence)
+    ]
+    return built[0] if is_single else built
+
+
+def _build_ventilation_spec(
+    model: "Model",
+    template: VentilationTemplate,
+    *,
+    name: str | None,
+):
+    if not isinstance(template, VentilationTemplate):
+        raise TypeError(
+            "load_ventilation_templates expects VentilationTemplate values, "
+            "e.g. VentilationStandard.ASHRAE_62_1_2019.OFFICES_OFFICE_SPACE; "
+            f"got {type(template).__name__}."
+        )
+    rec = template.record
 
     spec = openstudio.model.DesignSpecificationOutdoorAir(model.raw)
     spec.setName(name or f"{rec.name} Ventilation")
@@ -275,6 +273,11 @@ def load_ventilation_template(
     from ..registry import wrap
 
     return wrap(spec)
+
+
+# Singular aliases (a single call still accepts one template or a list).
+load_space_template = load_space_templates
+load_ventilation_template = load_ventilation_templates
 
 
 # --------------------------------------------------------------------------- #

@@ -15,7 +15,7 @@ def test_infiltration_standard_enum():
     assert len(names) == 7
     assert InfiltrationStandard.NECB_2020.label == "NECB 2020"
     assert InfiltrationStandard.NECB_2020.flow_exponent == 0.197
-    assert InfiltrationStandard.NECB_2020.include_roofs is False
+    assert InfiltrationStandard.NECB_2020.include_roofs is True
 
 
 def test_set_infiltration_standard_applies_to_every_space():
@@ -26,7 +26,9 @@ def test_set_infiltration_standard_applies_to_every_space():
 
     assert result["standard"] == "NECB 2020"
     assert result["flow_exponent"] == 0.197
-    assert result["openstudio_method"] == "Flow/ExteriorWallArea"
+    # NECB 2020 includes roofs -> leakage applied per exterior surface area.
+    assert result["include_roofs"] is True
+    assert result["openstudio_method"] == "Flow/ExteriorSurfaceArea"
     # headline metrics present
     for key in ("IAWG", "I75", "S", "A"):
         assert key in result

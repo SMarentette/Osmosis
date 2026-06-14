@@ -38,42 +38,39 @@ _METHOD_WALL = "Flow/ExteriorWallArea"
 class _Defaults:
     label: str
     flow_exponent: float
+    # ``include_roofs`` is the single source of truth for the leakage area: when
+    # True the design rate is applied per exterior *surface* area (walls+roofs),
+    # otherwise per exterior *wall* area. (See ``_method_for`` in the loader.)
     include_roofs: bool
     normalized_air_leakage_rate: float | None = None  # I75 @ 75 Pa, L/s·m²
     adjusted_air_leakage_rate: float | None = None     # IAWG, L/s·m²
-    openstudio_method: str = _METHOD_WALL
 
 
 class InfiltrationStandard(Enum):
     """Air-leakage code presets used by :func:`set_infiltration_standard`."""
 
     STEP_CODE_COV_V2 = _Defaults(
-        "Step Code - CoV V2", 0.112, False,
-        adjusted_air_leakage_rate=0.20, openstudio_method=_METHOD_WALL,
+        "Step Code - CoV V2", 0.112, False, adjusted_air_leakage_rate=0.20,
     )
     STEP_CODE_COV_V3 = _Defaults(
-        "Step Code - CoV V3", 0.112, False,
-        normalized_air_leakage_rate=1.5, openstudio_method=_METHOD_WALL,
+        "Step Code - CoV V3", 0.112, False, normalized_air_leakage_rate=1.5,
     )
     CAGBC_ZCB_V2 = _Defaults(
-        "CaGBC ZCBv2", 0.197, False,
-        normalized_air_leakage_rate=1.5, openstudio_method=_METHOD_WALL,
+        "CaGBC ZCBv2", 0.197, False, normalized_air_leakage_rate=1.5,
     )
     CAGBC_ZCB_V3 = _Defaults(
-        "CaGBC ZCBv3", 0.197, False,
-        adjusted_air_leakage_rate=0.25, openstudio_method=_METHOD_WALL,
+        "CaGBC ZCBv3", 0.197, False, adjusted_air_leakage_rate=0.25,
     )
     NECB_2017 = _Defaults(
-        "NECB 2017", 0.197, True,
-        adjusted_air_leakage_rate=0.25, openstudio_method=_METHOD_SURFACE,
+        "NECB 2017", 0.197, True, adjusted_air_leakage_rate=0.25,
     )
+    # NECB 2020 normalizes leakage over the whole above-grade envelope, so roofs
+    # are included and the rate applies per exterior surface area.
     NECB_2020 = _Defaults(
-        "NECB 2020", 0.197, False,
-        normalized_air_leakage_rate=1.5, openstudio_method=_METHOD_SURFACE,
+        "NECB 2020", 0.197, True, normalized_air_leakage_rate=1.5,
     )
     ASHRAE_62_2_2013 = _Defaults(
-        "ASHRAE 62.2-2013", 0.112, False,
-        normalized_air_leakage_rate=2.0, openstudio_method=_METHOD_SURFACE,
+        "ASHRAE 62.2-2013", 0.112, False, normalized_air_leakage_rate=2.0,
     )
 
     @property

@@ -70,11 +70,9 @@ from .air_loop_hvac_dedicated_outdoor_air_system import (
 )
 from .schedules import create_daily_schedule, create_ruleset_schedule
 from .standards import (
-    Standards,
-    SpaceTemplates,
-    ScheduleTemplates,
+    SpaceTemplateStandards,
     VentilationStandard,
-    VentilationTemplate,
+    ScheduleTemplates,
 )
 from .infiltration import InfiltrationStandard
 
@@ -156,11 +154,9 @@ __all__ = [
     "AirLoopHVACDedicatedOutdoorAirSystem",
     "create_daily_schedule",
     "create_ruleset_schedule",
-    "Standards",
-    "SpaceTemplates",
+    "SpaceTemplateStandards",
     "ScheduleTemplates",
     "VentilationStandard",
-    "VentilationTemplate",
     "InfiltrationStandard",
     "wrap",
     "wrap_collection",

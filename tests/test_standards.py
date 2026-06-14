@@ -1,32 +1,47 @@
 import osmosis as osmo
 from osmosis import (
-    Standards,
-    SpaceTemplates,
+    SpaceTemplateStandards,
     ScheduleTemplates,
     VentilationStandard,
-    VentilationTemplate,
 )
+from osmosis.standards.templates import SpaceTemplate, VentilationTemplate
 from osmosis.convert import Convert
 
 
-def test_enums_generated_from_databases():
-    # Standards is the fixed code/version list.
-    assert Standards.NECB_2020.source == "NECB"
-    assert Standards.NECB_2020.version == "2020"
-    assert Standards.ASHRAE_90_1_2019.source == "ASHRAE"
+def test_standard_enums_and_scoped_templates():
+    # The standard carries its source/version.
+    assert SpaceTemplateStandards.NECB_2020.source == "NECB"
+    assert SpaceTemplateStandards.NECB_2020.version == "2020"
+    assert SpaceTemplateStandards.ASHRAE_90_1_2019.source == "ASHRAE"
 
-    # SpaceTemplates / ScheduleTemplates come from the catalogs.
-    assert len(list(SpaceTemplates)) > 50
-    # NECB schedule members keep their NECB- prefix (no double "NECB").
+    # Templates hang off the standard and carry it with them.
+    spc = SpaceTemplateStandards.NECB_2020
+    assert len(spc.templates) > 50
+    tmpl = spc.STORAGE_ROOM_5_M2
+    assert isinstance(tmpl, SpaceTemplate)
+    assert tmpl.standard is spc
+    assert tmpl.name == "Storage room < 5 m2"
+    # tab-completion surfaces members via __dir__
+    assert "STORAGE_ROOM_5_M2" in dir(spc)
+
+    # ScheduleTemplates remains a flat catalog enum.
     assert hasattr(ScheduleTemplates, "NECB_A_OCCUPANCY")
     assert ScheduleTemplates.NECB_A_OCCUPANCY.value == ("NECB", "NECB-A-Occupancy")
 
 
+def test_unknown_template_raises_attribute_error():
+    try:
+        SpaceTemplateStandards.NECB_2020.NO_SUCH_TEMPLATE
+    except AttributeError as exc:
+        assert "no template" in str(exc)
+    else:
+        raise AssertionError("expected AttributeError")
+
+
 def test_load_necb_space_template_builds_loads():
     model = osmo.Model.new()
-    st = model.load_space_template(
-        Standards.NECB_2020, SpaceTemplates.STORAGE_ROOM_5_M2
-    )
+    spc = SpaceTemplateStandards.NECB_2020
+    st = model.load_space_templates(spc.STORAGE_ROOM_5_M2)
     raw = st.raw
 
     assert st.name == "Storage room < 5 m2"
@@ -41,13 +56,11 @@ def test_load_necb_space_template_builds_loads():
 
 def test_necb_dhw_load_stored_as_additional_property():
     model = osmo.Model.new()
-    st = model.load_space_template(
-        Standards.NECB_2020, SpaceTemplates.STORAGE_ROOM_5_M2_100_M2
-    )
+    spc = SpaceTemplateStandards.NECB_2020
+    st = model.load_space_templates(spc.STORAGE_ROOM_5_M2_100_M2)
     # NECB dhw_w_per_occ for this template is 300 W/person
     assert st.dhw_load == 300.0
     assert "dhw_w_per_person" in st.additional_properties
-    # represented as metadata, not a HotWaterEquipment load object
     assert len(model.raw.getHotWaterEquipments()) == 0
 
     st.dhw_load = None
@@ -64,12 +77,10 @@ def test_dhw_load_setter_and_getter_standalone():
 
 def test_sb10_overrides_lighting_for_necb():
     model = osmo.Model.new()
-    plain = model.load_space_template(
-        Standards.NECB_2020, SpaceTemplates.STORAGE_ROOM_5_M2, name="plain"
-    )
-    sb10 = model.load_space_template(
-        Standards.NECB_2020, SpaceTemplates.STORAGE_ROOM_5_M2,
-        sb_10=True, name="sb10",
+    spc = SpaceTemplateStandards.NECB_2020
+    plain = model.load_space_templates(spc.STORAGE_ROOM_5_M2, name="plain")
+    sb10 = model.load_space_templates(
+        spc.STORAGE_ROOM_5_M2, sb_10=True, name="sb10"
     )
     plain_lpd = plain.raw.lights()[0].lightsDefinition().wattsperSpaceFloorArea().get()
     sb10_lpd = sb10.raw.lights()[0].lightsDefinition().wattsperSpaceFloorArea().get()
@@ -79,11 +90,11 @@ def test_sb10_overrides_lighting_for_necb():
 def test_ashrae_lighting_is_version_sensitive():
     older_model = osmo.Model.new()
     newer_model = osmo.Model.new()
-    older = older_model.load_space_template(
-        Standards.ASHRAE_90_1_2004, SpaceTemplates.CONFERENCE_MEETING_MULTIPURPOSE
+    older = older_model.load_space_templates(
+        SpaceTemplateStandards.ASHRAE_90_1_2004.CONFERENCE_MEETING_MULTIPURPOSE
     )
-    newer = newer_model.load_space_template(
-        Standards.ASHRAE_90_1_2019, SpaceTemplates.CONFERENCE_MEETING_MULTIPURPOSE
+    newer = newer_model.load_space_templates(
+        SpaceTemplateStandards.ASHRAE_90_1_2019.CONFERENCE_MEETING_MULTIPURPOSE
     )
     older_lpd = older.raw.lights()[0].lightsDefinition().wattsperSpaceFloorArea().get()
     newer_lpd = newer.raw.lights()[0].lightsDefinition().wattsperSpaceFloorArea().get()
@@ -104,7 +115,6 @@ def test_create_schedule_set_assigns_by_category():
     raw = schedule_set.raw
     assert raw.numberofPeopleSchedule().get().name().get() == "NECB-A-Occupancy"
     assert raw.lightingSchedule().get().name().get() == "NECB-A-Lighting"
-    # Fan has no DefaultScheduleSet slot, but the ruleset is still built.
     assert model.schedule_ruleset.get_by_name("NECB-A-Fan") is not None
 
 
@@ -127,7 +137,6 @@ def test_necb_group_collects_set_schedules():
         "NECB-A-Electric-Equipment",
         "NECB-A-Service Water Heating",
     }
-    # accepts prefixed forms too
     assert ScheduleTemplates.necb_group("NECB-A") == group
     assert ScheduleTemplates.necb_group("NECB_A") == group
 
@@ -148,7 +157,6 @@ def test_later_schedule_overrides_same_slot():
         [*ScheduleTemplates.necb_group("A"), ScheduleTemplates.NECB_B_LIGHTING],
     ).raw
     assert ss.lightingSchedule().get().name().get() == "NECB-B-Lighting"
-    # the overridden NECB-A lighting is dropped, not built
     built = [
         s for s in model.raw.getScheduleRulesets()
         if s.name().get() == "NECB-A-Lighting"
@@ -156,17 +164,14 @@ def test_later_schedule_overrides_same_slot():
     assert built == []
 
 
-def test_load_space_template_list_and_schedule_set():
+def test_load_space_templates_list_and_schedule_set():
     model = osmo.Model.new()
+    spc = SpaceTemplateStandards.NECB_2020
     schedule_set = model.create_schedule_set(
         "NECB A", ScheduleTemplates.necb_group("A")
     )
-    result = model.load_space_template(
-        Standards.NECB_2020,
-        templates=[
-            SpaceTemplates.STORAGE_GARAGE_INTERIOR,
-            SpaceTemplates.STORAGE_ROOM_5_M2,
-        ],
+    result = model.load_space_templates(
+        [spc.STORAGE_GARAGE_INTERIOR, spc.STORAGE_ROOM_5_M2],
         schedule_set=schedule_set,
     )
     assert isinstance(result, list) and len(result) == 2
@@ -176,12 +181,53 @@ def test_load_space_template_list_and_schedule_set():
         assert dss.get().name().get() == "NECB A"
 
     # a single template still returns a single SpaceType
-    one = model.load_space_template(
-        Standards.NECB_2020, SpaceTemplates.STORAGE_ROOM_5_M2,
-        schedule_set=schedule_set, name="Solo",
+    one = model.load_space_templates(
+        spc.STORAGE_ROOM_5_M2, schedule_set=schedule_set, name="Solo"
     )
     assert not isinstance(one, list)
+    assert one.name == "Solo"
     assert one.raw.defaultScheduleSet().get().name().get() == "NECB A"
+
+
+def test_display_names_override_and_length_check():
+    model = osmo.Model.new()
+    spc = SpaceTemplateStandards.NECB_2020
+    sts = model.load_space_templates(
+        [spc.STORAGE_ROOM_5_M2, spc.STORAGE_GARAGE_INTERIOR],
+        display_names=["First", "Second"],
+    )
+    assert [st.name for st in sts] == ["First", "Second"]
+
+    # mismatched length is rejected
+    try:
+        model.load_space_templates(
+            [spc.STORAGE_ROOM_5_M2, spc.STORAGE_GARAGE_INTERIOR],
+            display_names=["only one"],
+        )
+    except ValueError as exc:
+        assert "display_names" in str(exc)
+    else:
+        raise AssertionError("expected ValueError")
+
+
+def test_multi_template_picker_renders_values_and_code_button():
+    from osmosis.standards._picker import MultiTemplatePicker
+
+    spc = SpaceTemplateStandards.NECB_2020
+    html = MultiTemplatePicker(
+        "Space Templates", "spc_tm_std", spc.templates
+    )._repr_html_()
+    assert "osm-mp-search" in html               # search box
+    assert "osm-mp-ck" in html                    # multi-select checkboxes
+    assert "Copy code" in html                    # <> code button
+    assert "spc_tm_std." in html                  # accessor uses the prefix
+    assert "osm-mp-chip" in html                  # value chips (LPD/EPD/…)
+
+
+def test_standard_show_methods_exist():
+    assert callable(SpaceTemplateStandards.NECB_2020.show)
+    assert callable(VentilationStandard.ASHRAE_62_1_2019.show)
+    assert callable(ScheduleTemplates.show)
 
 
 def test_ventilation_standard_enum_years():
@@ -190,17 +236,18 @@ def test_ventilation_standard_enum_years():
     assert VentilationStandard.ASHRAE_62_1_2019.year == "2019"
 
 
-def test_ventilation_templates_generated():
-    assert len(list(VentilationTemplate)) > 100
-    assert hasattr(VentilationTemplate, "OFFICES_OFFICE_SPACE")
+def test_ventilation_templates_scoped_to_edition():
+    vent = VentilationStandard.ASHRAE_62_1_2019
+    assert len(vent.templates) > 100
+    vt = vent.OFFICE_BUILDINGS_OFFICE_SPACE
+    assert isinstance(vt, VentilationTemplate)
+    assert vt.standard is vent
 
 
 def test_load_ventilation_template_builds_dsoa():
     model = osmo.Model.new()
-    spec = model.load_ventilation_template(
-        VentilationStandard.ASHRAE_62_1_2019,
-        VentilationTemplate.OFFICES_OFFICE_SPACE,
-    )
+    vent = VentilationStandard.ASHRAE_62_1_2019
+    spec = model.load_ventilation_templates(vent.OFFICE_BUILDINGS_OFFICE_SPACE)
     raw = spec.raw
     assert raw.outdoorAirMethod() == "Sum"
     # ASHRAE 62.1 office: 5 cfm/person, 0.06 cfm/ft2
@@ -210,29 +257,48 @@ def test_load_ventilation_template_builds_dsoa():
     assert abs(raw.outdoorAirFlowperFloorArea() - expected_area) < 1e-6
 
 
-def test_load_ventilation_template_accepts_string_and_assigns_to_space():
+def test_load_ventilation_templates_accepts_list():
     model = osmo.Model.new()
-    spec = model.load_ventilation_template(
-        VentilationStandard.ASHRAE_62_1_2022, "Offices - Office space"
+    vent = VentilationStandard.ASHRAE_62_1_2019
+    specs = model.load_ventilation_templates(
+        [vent.OFFICE_BUILDINGS_OFFICE_SPACE, vent.OFFICE_BUILDINGS_BREAKROOMS]
     )
-    space = model.add_space_type(name="Office")  # SpaceType accepts a DSOA too
-    # assignment via the Space wrapper API is exercised through a real space
-    import openstudio
-    sp = osmo.Space(openstudio.model.Space(model.raw))
-    sp.outdoor_air_definition = spec
-    assert sp.outdoor_air_definition is not None
+    assert isinstance(specs, list) and len(specs) == 2
+    for spec in specs:
+        assert spec.raw.outdoorAirMethod() == "Sum"
+    # a single template still returns a single spec, not a list
+    one = model.load_ventilation_templates(vent.OFFICE_BUILDINGS_OFFICE_SPACE)
+    assert not isinstance(one, list)
 
 
-def test_load_ventilation_template_unknown_raises():
+def test_ventilation_display_names():
+    model = osmo.Model.new()
+    vent = VentilationStandard.ASHRAE_62_1_2019
+    specs = model.load_ventilation_templates(
+        [vent.OFFICE_BUILDINGS_OFFICE_SPACE, vent.OFFICE_BUILDINGS_BREAKROOMS],
+        display_names=["oa1", "oa2"],
+    )
+    assert [s.raw.nameString() for s in specs] == ["oa1", "oa2"]
+
+
+def test_singular_aliases_still_work():
+    model = osmo.Model.new()
+    spc = SpaceTemplateStandards.NECB_2020
+    vent = VentilationStandard.ASHRAE_62_1_2019
+    st = model.load_space_template(spc.STORAGE_ROOM_5_M2, name="Solo")
+    assert st.name == "Solo"
+    spec = model.load_ventilation_template(vent.OFFICE_BUILDINGS_OFFICE_SPACE)
+    assert spec.raw.outdoorAirMethod() == "Sum"
+
+
+def test_load_ventilation_rejects_non_template():
     model = osmo.Model.new()
     try:
-        model.load_ventilation_template(
-            VentilationStandard.ASHRAE_62_1_2019, "no such space"
-        )
-    except KeyError as exc:
-        assert "No ventilation template" in str(exc)
+        model.load_ventilation_templates("Offices - Office space")
+    except TypeError as exc:
+        assert "VentilationTemplate" in str(exc)
     else:
-        raise AssertionError("expected KeyError")
+        raise AssertionError("expected TypeError")
 
 
 def test_schedules_are_reused_by_name():

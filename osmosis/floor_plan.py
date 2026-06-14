@@ -536,6 +536,21 @@ _CSS = """
 #{wid} .fp-noresults {{ color: {faint}; font-size: 12px; text-align: center;
   padding: 18px 8px; display: none; }}
 
+/* ---- list-mode toggle (Spaces | Space Types) ---- */
+#{wid} .fp-listmode {{ display: flex; gap: 2px; margin: 10px 12px 0;
+  background: {chip_bg}; border: 1px solid {border2}; border-radius: 9px;
+  padding: 3px; }}
+#{wid} .fp-lm-btn {{ flex: 1 1 auto; cursor: pointer; border: none;
+  border-radius: 7px; padding: 5px 8px; background: transparent; color: {muted};
+  font-weight: 600; font-size: 12px; transition: all .12s; }}
+#{wid} .fp-lm-btn:hover {{ color: {text}; }}
+#{wid} .fp-lm-btn.active {{ background: {chip_active}; color: {accent};
+  box-shadow: 0 1px 3px {shadow}; }}
+#{wid} .fp-typelist {{ flex: 1 1 auto; overflow-y: auto; padding: 0 8px 8px; }}
+#{wid} .fp-trow.active {{ background: {accent_soft};
+  box-shadow: inset 0 0 0 1px {accent_border}; }}
+#{wid} .fp-trow.active .nm {{ color: {accent_strong}; }}
+
 /* ---- stage ---- */
 #{wid} .fp-stage {{ position: relative; flex: 1 1 auto; min-width: 0;
   background: {stage}; overflow: hidden; }}
@@ -857,6 +872,7 @@ _JS = r"""
       cb.title = n === 0 ? 'Select spaces to copy code' : 'Copy Python code for ' + n + ' space' + (n === 1 ? '' : 's');
     }}
     if (typeof updateAssignBtn === 'function') updateAssignBtn();
+    if (typeof updateTypeRowStates === 'function') updateTypeRowStates();
   }}
 
   function clearSelection() {{
@@ -905,6 +921,90 @@ _JS = r"""
 
   var selectAllBtn = root.querySelector('.fp-selectall-btn');
   if (selectAllBtn) selectAllBtn.addEventListener('click', selectAllVisible);
+
+  function deselectMany(cids) {{
+    var changed = false;
+    cids.forEach(function(cid) {{
+      if (!selSet.has(cid)) return;
+      selSet.delete(cid); changed = true;
+      root.querySelectorAll('.sp[data-cid="' + cid + '"]').forEach(function(el) {{ el.classList.remove('sel'); }});
+      var row = listEl.querySelector('.fp-row[data-cid="' + cid + '"]');
+      if (row) row.classList.remove('sel');
+    }});
+    if (!changed) return;
+    var arr = Array.from(selSet); lastCid = arr.length ? arr[arr.length - 1] : null;
+    if (lastCid) showInspect(data[lastCid]);
+    else inspect.innerHTML = '<span class="muted">Select a space in the list or plan to inspect it.</span>';
+    updateSelCount();
+    if (update3d) update3d();
+  }}
+
+  // ---------- space-type list ----------
+  var typeListEl = root.querySelector('.fp-typelist');
+  var listMode = 'spaces';
+  function spacesOfType(t) {{
+    return Object.keys(data).filter(function(cid) {{
+      return (data[cid].type || '(Unassigned)') === t;
+    }});
+  }}
+  // Click a type: select all its spaces, or deselect them if all already selected.
+  function toggleType(t) {{
+    var cids = spacesOfType(t);
+    if (!cids.length) return;
+    if (cids.every(function(c) {{ return selSet.has(c); }})) deselectMany(cids);
+    else selectMany(cids);
+  }}
+  function updateTypeRowStates() {{
+    if (!typeListEl) return;
+    typeListEl.querySelectorAll('.fp-trow').forEach(function(row) {{
+      var cids = spacesOfType(row.getAttribute('data-type'));
+      var all = cids.length && cids.every(function(c) {{ return selSet.has(c); }});
+      row.classList.toggle('active', !!all);
+    }});
+  }}
+  // (Re)build the Space Types list from the current space data so it always
+  // reflects the model — including space types assigned live in the panel.
+  function buildTypeList() {{
+    if (!typeListEl) return;
+    var counts = {{}};
+    Object.keys(data).forEach(function(cid) {{
+      var t = data[cid].type || '(Unassigned)';
+      counts[t] = (counts[t] || 0) + 1;
+    }});
+    var names = Object.keys(counts).sort(function(a, b) {{
+      if (a === '(Unassigned)') return 1;
+      if (b === '(Unassigned)') return -1;
+      return a.localeCompare(b, undefined, {{ numeric: true }});
+    }});
+    var cm = buildColorMap('type', '');
+    function attr(s) {{ return esc(s).replace(/"/g, '&quot;'); }}
+    var body = names.map(function(t) {{
+      var nn = counts[t];
+      return '<div class="fp-row fp-trow" data-type="' + attr(t) + '">'
+        + '<span class="sw" style="background:' + (cm[t] || NONE_COLOR) + '"></span>'
+        + '<span class="meta"><span class="nm" title="' + attr(t) + '">' + esc(t) + '</span>'
+        + '<span class="sub">' + nn + ' space' + (nn === 1 ? '' : 's') + '</span></span></div>';
+    }}).join('');
+    typeListEl.innerHTML = body + '<div class="fp-noresults">No space types match.</div>';
+    typeListEl.querySelectorAll('.fp-trow').forEach(function(row) {{
+      row.addEventListener('click', function() {{ toggleType(row.getAttribute('data-type')); }});
+    }});
+    updateTypeRowStates();
+    runSearch();
+  }}
+  // Spaces | Space Types toggle.
+  root.querySelectorAll('.fp-lm-btn').forEach(function(btn) {{
+    btn.addEventListener('click', function() {{
+      listMode = btn.getAttribute('data-listmode');
+      root.querySelectorAll('.fp-lm-btn').forEach(function(b) {{ b.classList.toggle('active', b === btn); }});
+      var types = listMode === 'types';
+      listEl.style.display = types ? 'none' : '';
+      if (typeListEl) typeListEl.style.display = types ? '' : 'none';
+      var s = root.querySelector('.fp-search');
+      if (s) {{ s.value = ''; s.placeholder = types ? 'Search space types…' : 'Search spaces…'; }}
+      buildTypeList();
+    }});
+  }});
 
   root.querySelectorAll('.sp').forEach(function(el) {{
     var cid = el.getAttribute('data-cid');
@@ -1034,6 +1134,7 @@ _JS = r"""
     colorMap = buildColorMap(cbKey, cbProp);
     buildLegend();
     applyColors();
+    if (typeof buildTypeList === 'function') buildTypeList();
   }}
 
   var cbSelect = root.querySelector('.fp-cb-select');
@@ -1215,9 +1316,23 @@ _JS = r"""
 
   // ---------- search ----------
   var search = root.querySelector('.fp-search');
-  var noRes = root.querySelector('.fp-noresults');
-  search.addEventListener('input', function() {{
+  function runSearch() {{
     var q = search.value.trim().toLowerCase();
+
+    // Space-types mode: filter the type rows by name; leave the plan as-is.
+    if (listMode === 'types' && typeListEl) {{
+      var th = 0;
+      typeListEl.querySelectorAll('.fp-trow').forEach(function(row) {{
+        var hay = (row.getAttribute('data-type') || '').toLowerCase();
+        var hit = !q || hay.indexOf(q) >= 0;
+        row.classList.toggle('hide', !hit);
+        if (hit) th++;
+      }});
+      var tnr = typeListEl.querySelector('.fp-noresults');
+      if (tnr) tnr.style.display = (q && !th) ? 'block' : 'none';
+      return;
+    }}
+
     var hits = 0;
     listEl.querySelectorAll('.fp-row').forEach(function(row) {{
       var info = data[row.getAttribute('data-cid')];
@@ -1232,13 +1347,15 @@ _JS = r"""
       var any = listEl.querySelector('.fp-row[data-lv="' + (window.CSS && CSS.escape ? CSS.escape(lv) : lv) + '"]:not(.hide)');
       h.style.display = any ? '' : 'none';
     }});
-    if (noRes) noRes.style.display = (q && !hits) ? 'block' : 'none';
+    var nr = listEl.querySelector('.fp-noresults');
+    if (nr) nr.style.display = (q && !hits) ? 'block' : 'none';
     root.querySelectorAll('.sp').forEach(function(el) {{
       var info = data[el.getAttribute('data-cid')];
       var hay = (info.name + ' ' + (info.type || '') + ' ' + (info.zone || '')).toLowerCase();
       el.classList.toggle('dim', !!q && hay.indexOf(q) < 0);
     }});
-  }});
+  }}
+  search.addEventListener('input', runSearch);
 
   // ---------- labels ----------
   var lblChk = root.querySelector('.fp-labels');
@@ -1713,6 +1830,26 @@ class FloorPlan2D:
         parts.append('<div class="fp-noresults">No spaces match.</div>')
         return "".join(parts)
 
+    def _space_type_list(self) -> str:
+        """The left sidebar's space-type rows (one per distinct type used)."""
+        counts: dict[str, int] = {}
+        for sp in self.model.spaces:
+            counts[sp.space_type] = counts.get(sp.space_type, 0) + 1
+
+        parts: list[str] = []
+        for tname in sorted(counts, key=str.lower):
+            n = counts[tname]
+            parts.append(
+                f'<div class="fp-row fp-trow" data-type="{_esc(tname)}">'
+                f'<span class="sw"></span>'
+                f'<span class="meta"><span class="nm" title="{_esc(tname)}">'
+                f'{_esc(tname)}</span>'
+                f'<span class="sub">{n} space{"s" if n != 1 else ""}</span>'
+                f'</span></div>'
+            )
+        parts.append('<div class="fp-noresults">No space types match.</div>')
+        return "".join(parts)
+
     def _repr_html_(self) -> str:
         m = self.model
         wid = "osm-fp-" + uuid.uuid4().hex
@@ -1793,10 +1930,15 @@ class FloorPlan2D:
   </div>
   <div class="fp-body">
     <div class="fp-side">
+      <div class="fp-listmode">
+        <button class="fp-lm-btn active" data-listmode="spaces">Spaces</button>
+        <button class="fp-lm-btn" data-listmode="types">Space Types</button>
+      </div>
       <div class="fp-search-wrap">
         <input class="fp-search" type="search" placeholder="Search spaces…">
       </div>
       <div class="fp-list fp-scroll">{self._space_list()}</div>
+      <div class="fp-typelist fp-scroll" style="display:none">{self._space_type_list()}</div>
     </div>
     <div class="fp-stage">
       <div class="fp-toast">Copied!</div>

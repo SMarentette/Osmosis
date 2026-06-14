@@ -5,45 +5,51 @@ Two SQLite catalogs ship under ``osmosis/data``:
 - ``necb_standards.db``    — Canadian NECB program-type loads + schedules.
 - ``openstudio_standards.db`` — ASHRAE 90.1 / OpenStudio space types + schedules.
 
-This package exposes three enums and the loader functions used by
-:class:`osmosis.Model`:
+Templates hang off their standard and carry it with them, so loading needs only
+the template::
 
-    from osmosis import Standards, SpaceTemplates, ScheduleTemplates
+    from osmosis import SpaceTemplateStandards, VentilationStandard, ScheduleTemplates
 
-    standard = Standards.NECB_2020
-    model.load_space_template(standard, SpaceTemplates.STORAGE_ROOM_LT_5_M2)
+    spc = SpaceTemplateStandards.NECB_2020
+    spc.show()                                   # searchable picker (values + code)
+    model.load_space_templates([spc.DWELLING_UNIT, spc.CORRIDOR_OTHER])
+
+    vent = VentilationStandard.ASHRAE_62_1_2019
+    model.load_ventilation_templates(vent.OFFICES_OFFICE_SPACE)
+
     model.create_schedule_set(
         name="NECB A",
-        schedules=[ScheduleTemplates.NECB_A_OCCUPANCY,
-                   ScheduleTemplates.NECB_A_FAN],
+        schedules=ScheduleTemplates.necb_group("A"),
     )
 
-``SpaceTemplates`` and ``ScheduleTemplates`` are generated at import time from
-the databases, so every catalog row is an enum member (and tab-completes in a
-notebook).
+A standard's templates are read from the database lazily on first access (and
+tab-complete in a notebook). ``ScheduleTemplates`` is a flat catalog enum.
 """
 from __future__ import annotations
 
 from .enums import (
-    Standards,
-    SpaceTemplates,
-    ScheduleTemplates,
+    SpaceTemplateStandards,
     VentilationStandard,
-    VentilationTemplate,
+    ScheduleTemplates,
 )
+from .templates import SpaceTemplate, VentilationTemplate
 from .loader import (
+    load_space_templates,
+    load_ventilation_templates,
     load_space_template,
-    create_schedule_set,
     load_ventilation_template,
+    create_schedule_set,
 )
 
 __all__ = [
-    "Standards",
-    "SpaceTemplates",
-    "ScheduleTemplates",
+    "SpaceTemplateStandards",
     "VentilationStandard",
+    "ScheduleTemplates",
+    "SpaceTemplate",
     "VentilationTemplate",
+    "load_space_templates",
+    "load_ventilation_templates",
     "load_space_template",
-    "create_schedule_set",
     "load_ventilation_template",
+    "create_schedule_set",
 ]
