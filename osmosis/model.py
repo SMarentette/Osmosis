@@ -22,6 +22,8 @@ from .electric_equipment import ElectricEquipment
 if TYPE_CHECKING:
     from .plant_loop import PlantLoop
     from ._diagram_gallery import DiagramCollection
+    from .standards.enums import Standards
+    from .construction_set import DefaultConstructionSet
 
 
 class Model(OsmObject):
@@ -36,7 +38,9 @@ class Model(OsmObject):
         translator = openstudio.osversion.VersionTranslator()
         os_model = translator.loadModel(openstudio.toPath(str(path)))
         if os_model.is_initialized():
-            return cls(os_model.get())
+            model = cls(os_model.get())
+            model._path = str(path)
+            return model
         raise ValueError(f"Could not load model from {path}")
 
     @property
@@ -161,6 +165,110 @@ class Model(OsmObject):
             numeric_type=numeric_type,
         )
 
+    def load_space_template(
+        self,
+        standard: "Standards",
+        template=None,
+        *,
+        templates=None,
+        sb_10: bool = False,
+        name: str | None = None,
+        schedule_set: DefaultScheduleSet | None = None,
+    ) -> "SpaceType | list[SpaceType]":
+        """Create one or more SpaceTypes pre-loaded from a standards catalog.
+
+        Args:
+            standard: A ``Standards`` member (selects database + version).
+            template: A ``SpaceTemplates`` member, name/slug, or a list of them.
+                ``templates`` is accepted as an alias.
+            templates: Alias for ``template`` (reads better with a list).
+            sb_10: NECB only — override lighting power density from the SB-10
+                table when a fuzzy match scores above threshold.
+            name: Name for the new SpaceType; defaults to the catalog name.
+                Ignored when building a list.
+            schedule_set: A ``DefaultScheduleSet`` to set as each new
+                SpaceType's default schedule set.
+
+        Returns:
+            The created ``SpaceType``, or a list when a list of templates was
+            supplied.
+        """
+        from .standards.loader import load_space_template
+
+        return load_space_template(
+            self,
+            standard,
+            template,
+            templates=templates,
+            sb_10=sb_10,
+            name=name,
+            schedule_set=schedule_set,
+        )
+
+    def create_schedule_set(
+        self,
+        name: str,
+        schedules,
+    ) -> DefaultScheduleSet:
+        """Create a DefaultScheduleSet from a list of ``ScheduleTemplates``.
+
+        Each schedule is built (or reused by name) and assigned to the matching
+        slot by its catalog category. Schedules without a slot (Fan, Thermostat,
+        Processes) are still created but left unassigned.
+        """
+        from .standards.loader import create_schedule_set
+
+        return create_schedule_set(self, name, schedules)
+
+    def create_construction_set(
+        self,
+        prefix: str,
+        *,
+        wall_r_value_ip: float | None = None,
+        roof_r_value_ip: float | None = None,
+        floor_r_value_ip: float | None = None,
+        window_u_value_ip: float | None = None,
+        window_shgc: float | None = None,
+        name: str | None = None,
+    ) -> "DefaultConstructionSet":
+        """Build a DefaultConstructionSet from simple IP performance targets.
+
+        Synthesizes single-layer "simple" constructions: a MasslessOpaqueMaterial
+        (R-only) per opaque surface and a SimpleGlazing (U-factor + SHGC) for
+        windows. Only the exterior defaults are set. Each provided value is
+        named ``"{prefix} R-{r:g} {Surface}"`` — e.g. ``"Office R-33 Wall"`` —
+        and the window ``"{prefix} U-{u:g} SHGC-{shgc:g} Window"``.
+
+        Every field is optional; a ``None`` simply leaves that surface type
+        undefined. Windows are all-or-nothing (need both U-factor and SHGC).
+        Idempotent by name: a set named ``prefix`` (or ``name``) is reused.
+
+        Args:
+            prefix: Names the set and prefixes each construction (e.g. "Office").
+            wall_r_value_ip: Exterior wall R-value, ft²·h·°F/Btu.
+            roof_r_value_ip: Exterior roof R-value, ft²·h·°F/Btu.
+            floor_r_value_ip: Exterior floor R-value, ft²·h·°F/Btu.
+            window_u_value_ip: Window U-factor, Btu/(ft²·h·°F).
+            window_shgc: Window solar heat gain coefficient, 0..1.
+            name: Construction-set name; defaults to ``prefix``.
+
+        Returns:
+            The created (or reused) :class:`~osmosis.DefaultConstructionSet`.
+            Call ``.assign_to(spaces)`` to apply it.
+        """
+        from .construction_set import create_construction_set
+
+        return create_construction_set(
+            self,
+            prefix,
+            wall_r_value_ip=wall_r_value_ip,
+            roof_r_value_ip=roof_r_value_ip,
+            floor_r_value_ip=floor_r_value_ip,
+            window_u_value_ip=window_u_value_ip,
+            window_shgc=window_shgc,
+            name=name,
+        )
+
     def add_people(
         self,
         definition: PeopleDefinition,
@@ -237,6 +345,37 @@ class Model(OsmObject):
         return col
 
     @property
+    def schedule_rulesets(self) -> "DiagramCollection":
+        """All ScheduleRulesets, as a gallery-aware collection (``.show()``).
+
+        ``.show()`` renders a searchable list of every rule-based schedule, each
+        plotted as a 24-hour step chart (Weekday / Saturday / Sunday toggles).
+        """
+        from ._diagram_gallery import DiagramCollection
+
+        col = DiagramCollection(
+            wrap(schedule) for schedule in self._os_obj.getScheduleRulesets()
+        )
+        col._gallery_title = "Schedules"
+        return col
+
+    @property
+    def schedule_rules(self) -> "DiagramCollection":
+        """Alias for :attr:`schedule_rulesets` (the rule-based schedules)."""
+        return self.schedule_rulesets
+
+    @property
+    def schedule_constants(self) -> "DiagramCollection":
+        """All ScheduleConstants, as a gallery-aware collection (``.show()``)."""
+        from ._diagram_gallery import DiagramCollection
+
+        col = DiagramCollection(
+            wrap(schedule) for schedule in self._os_obj.getScheduleConstants()
+        )
+        col._gallery_title = "Constant Schedules"
+        return col
+
+    @property
     def air_loop_hvac_dedicated_outdoor_air_systems(self) -> "DiagramCollection":
         """All DOAS units, as a gallery-aware collection (``.show()``)."""
         from ._diagram_gallery import DiagramCollection
@@ -296,6 +435,43 @@ class Model(OsmObject):
             raise KeyError(f"{type_name} named {name!r} was not found")
         return obj
 
+    def collect_by_name(
+        self,
+        object_type,
+        names: list[str],
+        *,
+        case_sensitive: bool = True,
+    ) -> list[OsmObject]:
+        """Return every object of a type whose name appears in *names*.
+
+        Designed to pair with ``Model.floor_plan()``'s copy-code button, which
+        produces ``model.collect_by_name(OsmObject.Space, [...])``.
+
+        Args:
+            object_type: A model attribute name, SDK type name, wrapper class
+                (e.g. ``OsmObject.Space``), manager, or iterable collection.
+            names: Names to match.  Order of the returned list follows the
+                model's internal ordering, not the order of *names*.
+            case_sensitive: Match names exactly by default.
+
+        Returns:
+            list[OsmObject]: Matched objects in model order.
+        """
+        if isinstance(object_type, type) and issubclass(object_type, OsmObject):
+            object_type = object_type.__name__
+        name_set = set(names) if case_sensitive else {n.lower() for n in names}
+        result = []
+        for obj in self._objects_for_name_query(object_type):
+            obj_name = getattr(obj, "name", None)
+            match = (
+                obj_name in name_set
+                if case_sensitive
+                else (obj_name or "").lower() in name_set
+            )
+            if match:
+                result.append(obj)
+        return result
+
     def _objects_for_name_query(self, object_type) -> Iterable:
         if isinstance(object_type, str):
             object_type = self._resolve_name_query_target(object_type)
@@ -352,6 +528,44 @@ class Model(OsmObject):
         raw_components = self._os_obj.getZoneHVACComponents()
         return [wrap(component) for component in raw_components]
 
+    def panel(
+        self,
+        object_type: str | None = None,
+        types: list[str] | None = None,
+        units: str = "SI",
+        live: bool = True,
+        height: int = 640,
+        page_size: int | None = None,
+        show_topology: bool = False,
+    ):
+        """Render a Panel spreadsheet editor over the live model.
+
+        Returns a ``pn.viewable.Viewable``; in a notebook the bare return
+        renders inline. Use ``.servable()`` or ``pn.serve(model.panel())``
+        for a standalone app.
+
+        Args:
+            object_type: Initial OS:* type to display; defaults to first by name.
+            types: Restrict the sidebar to these OS:* type names.
+            units: ``"SI"`` (default) or ``"IP"`` display mode.
+            live: ``True`` calls ``setString`` immediately on edit; ``False``
+                stages edits in a pending map until Save is clicked.
+            height: Pixel height of the grid widget.
+            page_size: Rows per page (``None`` = fit all rows to height).
+            show_topology: Show OS:Node/Connection/etc. objects (hidden by default).
+        """
+        from ._panel import build_panel
+        return build_panel(
+            self,
+            object_type=object_type,
+            types=types,
+            units=units,
+            live=live,
+            height=height,
+            page_size=page_size,
+            show_topology=show_topology,
+        )
+
     def show(self) -> None:
         """Render a "model at a glance" dashboard in a Jupyter notebook.
 
@@ -371,27 +585,32 @@ class Model(OsmObject):
             print(dashboard._repr_html_())
 
     def floor_plan(self, theme: str = "dark") -> None:
-        """Render an interactive 2D floor plan in a Jupyter notebook.
+        """Render an interactive 2D/3D floor plan in a Jupyter notebook.
 
-        Draws the building's spaces as a top-down plan, one level at a time
-        (level buttons across the top). A searchable space list runs down the
-        left and a properties/legend panel down the right; pan/zoom with the
-        mouse, recolor via "Color by", and click a space (in the list or the
-        plan) to highlight and inspect it.
+        Draws the building's spaces as a top-down plan (and an orbitable 3D
+        view), one level at a time. A searchable space list runs down the left
+        and a properties/legend panel down the right; pan/zoom with the mouse,
+        recolor via "Color by", and click spaces (in the list, plan, or 3D) to
+        multi-select and inspect them.
+
+        With "Color by" set to Space Type, Construction Set, or an Additional
+        Property, the Properties panel offers an Assign control: multi-select
+        spaces, pick a target, and apply. Staged assignments surface an "Update
+        .osm" / "Revert" bar at the top — Update writes them to the live model
+        (and the source .osm, when known). Live assignment needs ipywidgets.
 
         Args:
             theme: "dark" (default) or "light".
         """
         from .floor_plan import render_floor_plan
+        from ._bridge import display_diagram
 
         title = (self.name or "Model") + " — Floor Plan"
-        plan = render_floor_plan(self._os_obj, title=title, theme=theme)
-        try:
-            from IPython.display import HTML, display
-
-            display(HTML(plan._repr_html_()))
-        except ImportError:
-            print(plan._repr_html_())
+        plan = render_floor_plan(
+            self._os_obj, title=title, theme=theme,
+            path=getattr(self, "_path", None),
+        )
+        display_diagram(plan._repr_html_())
 
     @property
     def zone_hvac_equipment_lists(self) -> list[OsmObject]:

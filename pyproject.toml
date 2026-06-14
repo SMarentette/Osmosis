@@ -9,8 +9,12 @@ description = "OpenStudio wrapper library"
 requires-python = ">=3.8"
 dependencies = []
 
+[project.optional-dependencies]
+panel = ["panel>=1.9,<2"]
+
 [tool.setuptools.packages.find]
 where = ["."]
 
 [tool.setuptools.package-data]
-osmosis = ["py.typed", "*.pyi"]
+osmosis = ["py.typed", "*.pyi", "data/*.db", "data/*.json"]
+"osmosis.standards" = ["*.pyi"]

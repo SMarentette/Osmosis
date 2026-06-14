@@ -1,0 +1,519 @@
+"""Panel-based spreadsheet editor over a live OpenStudio model.
+
+Entry point: build_panel(model, **kw) → pn.viewable.Viewable
+"""
+from __future__ import annotations
+
+from .reader import ModelReader, TOPOLOGY
+from .columns import build_column_config
+from .writeback import WriteBack
+from .detail import format_idf_block
+from .units import apply_unit_conversion
+
+
+def build_panel(
+    model,
+    *,
+    object_type: str | None = None,
+    types: list[str] | None = None,
+    units: str = "SI",
+    live: bool = True,
+    height: int = 640,
+    page_size: int | None = None,
+    show_topology: bool = False,
+):
+    try:
+        import panel as pn
+    except ImportError:
+        raise ImportError(
+            "model.panel() needs panel>=1.9 — pip install 'osmosis[panel]'"
+        )
+    pn.extension("tabulator")
+    app = PanelApp(
+        model,
+        object_type=object_type,
+        types=types,
+        units=units,
+        live=live,
+        height=height,
+        page_size=page_size,
+        show_topology=show_topology,
+    )
+    return app.build()
+
+
+class PanelApp:
+    def __init__(
+        self,
+        model,
+        *,
+        object_type: str | None = None,
+        types: list[str] | None = None,
+        units: str = "SI",
+        live: bool = True,
+        height: int = 640,
+        page_size: int | None = None,
+        show_topology: bool = False,
+    ):
+        self.model = model
+        self._types = types
+        self._show_topology = show_topology
+        self._initial_type = object_type
+        self.units = units
+        self.live = live
+        self.height = height
+        self.page_size = page_size
+        self.pending: dict = {}
+        self.table = None
+        self.columns: dict = {}
+        self.current_type: str | None = None
+        self._jump_target: str | None = None  # handle pending a jump
+        self._nav_history: list[tuple[str, str | None]] = []  # (type option, focus handle)
+        self._content_col = None
+        self._table_slot = 2
+        self.reader = ModelReader(model, types=types, show_topology=show_topology)
+        self.writeback = WriteBack(self)
+
+        # UI widgets — populated in build()
+        self._all_type_options: list[str] = []
+        self.type_search = None
+        self.type_select = None
+        self.sidebar_toggle = None
+        self._sidebar_col = None
+        self.unit_toggle = None
+        self.jump_btn = None
+        self.back_btn = None
+        self.save_btn = None
+        self.revert_btn = None
+        self.delete_btn = None
+        self.detail = None
+        self.status = None
+        self.status_close = None
+        self._status_bar = None
+
+    # ------------------------------------------------------------------
+    # Public
+    # ------------------------------------------------------------------
+
+    def build(self):
+        import panel as pn
+
+        counts = self.reader.type_counts()
+        if not counts:
+            return pn.pane.Markdown("No objects found in model.")
+
+        options = [f"{t}  ({n})" for t, n in counts]
+        initial = options[0]
+        if self._initial_type:
+            for opt in options:
+                if opt.startswith(self._initial_type + "  ("):
+                    initial = opt
+                    break
+
+        self._all_type_options = options
+
+        self.type_search = pn.widgets.TextInput(
+            placeholder="Search types…",
+            sizing_mode="stretch_width",
+            margin=(0, 0, 4, 0),
+        )
+        self.type_search.param.watch(self._filter_types, "value")
+
+        self.type_select = pn.widgets.Select(
+            name="",
+            options=options,
+            value=initial,
+            size=24,
+            sizing_mode="stretch_height",
+        )
+        self.type_select.param.watch(self._switch_type, "value")
+
+        self.unit_toggle = pn.widgets.ToggleGroup(
+            name="Units", options=["SI", "IP"], value=self.units, behavior="radio"
+        )
+        self.unit_toggle.param.watch(self._switch_units, "value")
+
+        self.sidebar_toggle = pn.widgets.Button(
+            name="◀", width=36, height=30, button_type="light", margin=(0, 4, 0, 0)
+        )
+        self.sidebar_toggle.on_click(self._toggle_sidebar)
+
+        self.back_btn = pn.widgets.Button(
+            name="← Back", button_type="light", visible=False,
+            width=90, align="center",
+        )
+        self.back_btn.on_click(self._go_back)
+
+        self.jump_btn = pn.widgets.Button(
+            name="Jump to →", button_type="light", disabled=True,
+            width=170, align="center",
+        )
+        self.jump_btn.on_click(self._do_jump)
+
+        self.save_btn = pn.widgets.Button(name="Save .osm", button_type="primary")
+        self.revert_btn = pn.widgets.Button(name="Revert")
+        self.delete_btn = pn.widgets.Button(name="Delete selected", button_type="danger")
+        self.save_btn.on_click(self._save)
+        self.revert_btn.on_click(self._revert)
+        self.delete_btn.on_click(self._delete)
+
+        self.detail = pn.pane.Markdown("", sizing_mode="stretch_width", height=180)
+        self.status = pn.pane.Alert(
+            "", alert_type="danger", sizing_mode="stretch_width",
+            margin=(0, 0, 0, 0),
+        )
+        self.status_close = pn.widgets.Button(
+            name="✕", width=36, button_type="light",
+            margin=(0, 0, 0, 4), align="start",
+        )
+        self.status_close.on_click(lambda *_: self._clear_status())
+        # Dismissable status bar (hidden until a message is shown).
+        self._status_bar = pn.Row(
+            self.status, self.status_close,
+            sizing_mode="stretch_width", visible=False, margin=(0, 0, 6, 0),
+        )
+
+        self._switch_type()     # populate grid for the initial type
+
+        toolbar = pn.Row(
+            self.sidebar_toggle,
+            self.unit_toggle,
+            self.back_btn,
+            self.jump_btn,
+            pn.Spacer(sizing_mode="stretch_width"),
+            self.save_btn,
+            self.revert_btn,
+            self.delete_btn,
+        )
+
+        self._sidebar_col = pn.Column(
+            self.type_search,
+            self.type_select,
+            width=220,
+            sizing_mode="stretch_height",
+        )
+
+        # Keep a handle to the content column and the table's slot so we can
+        # swap in a freshly built Tabulator on type switch (mutating columns
+        # in place leaves the frontend holding stale model refs → crashes).
+        self._table_slot = 2
+        self._content_col = pn.Column(
+            toolbar, self._status_bar, self.table, self.detail,
+            sizing_mode="stretch_width",
+        )
+        return pn.Row(
+            self._sidebar_col,
+            self._content_col,
+            sizing_mode="stretch_both",
+        )
+
+    # ------------------------------------------------------------------
+    # Type / unit switching
+    # ------------------------------------------------------------------
+
+    def _switch_type(self, *_):
+        if not self.type_select or not self.type_select.value:
+            return
+        self.current_type = self.type_select.value.split("  (")[0]
+        self._render()
+        self._clear_status()
+
+    def _switch_units(self, *_):
+        if self.unit_toggle is None:
+            return
+        value = self.unit_toggle.value
+        if isinstance(value, list):
+            value = value[0] if value else "SI"
+        if value == self.units or self.current_type is None:
+            self.units = value
+            return
+        self.units = value
+        self._render()
+
+    def _render(self):
+        """Build a fresh table for the current type/units and swap it in.
+
+        A new widget (rather than in-place column mutation) avoids the
+        frontend ``UnknownReferenceError`` that occurs when the column schema
+        changes underneath an existing Tabulator model.
+        """
+        import panel as pn
+
+        otype = self.current_type
+        meta = self.reader._meta_by_type[otype]
+        df = self.reader.dataframe(otype)
+        if self.units == "IP":
+            df = apply_unit_conversion(df, meta, "SI", "IP")
+        cfg = build_column_config(meta, self.reader, units=self.units)
+        self.columns = cfg
+
+        table = pn.widgets.Tabulator(df, **self._table_kwargs(cfg))
+        table.on_edit(self.writeback.on_edit)
+        table.on_click(self._on_click)
+        self.table = table
+        if self._content_col is not None:
+            self._content_col[self._table_slot] = table
+
+    # ------------------------------------------------------------------
+    # Click → detail pane + jump-to-reference
+    # ------------------------------------------------------------------
+
+    def _on_click(self, event):
+        df = self.table.value
+        if event.row >= len(df):
+            return
+        handle = df.iat[event.row, df.columns.get_loc("object_id")]
+        obj = self.reader._by_handle.get(handle)
+        if obj is None:
+            return
+        self.detail.object = format_idf_block(obj)
+
+        # Reference cells: arm the explicit Jump button instead of navigating
+        # away on click (auto-jump made reference cells impossible to edit).
+        col = event.column
+        if col in self.columns.get("ref_options", {}) and event.value:
+            h = self.reader.handle_for_name(event.value)
+            tgt = self.reader._by_handle.get(h) if h else None
+            if tgt is not None:
+                self._jump_target = h
+                self.jump_btn.name = f"Jump to → {event.value}"[:40]
+                self.jump_btn.disabled = False
+                return
+        self._jump_target = None
+        self.jump_btn.name = "Jump to →"
+        self.jump_btn.disabled = True
+
+    def _do_jump(self, *_):
+        h = self._jump_target
+        if not h:
+            return
+        tgt = self.reader._by_handle.get(h)
+        if tgt is None:
+            return
+        opt = self._option_for(tgt.iddObject().name())
+        if opt:
+            # Remember where we came from so the user can hop back.
+            self._nav_history.append(
+                (self.type_select.value, self._current_focus_handle())
+            )
+            self._update_back_btn()
+            self._goto_type(opt, focus_handle=h)
+        self._jump_target = None
+        self.jump_btn.name = "Jump to →"
+        self.jump_btn.disabled = True
+
+    def _go_back(self, *_):
+        if not self._nav_history:
+            return
+        opt, focus = self._nav_history.pop()
+        self._update_back_btn()
+        # Counts in the option label may have shifted; re-resolve by type name.
+        otype = opt.split("  (")[0]
+        self._goto_type(self._option_for(otype) or opt, focus_handle=focus)
+
+    def _goto_type(self, opt: str, *, focus_handle: str | None = None):
+        """Navigate the sidebar to a type option and optionally select a row."""
+        if self.type_search is not None and self.type_search.value:
+            self.type_search.value = ""
+        self.type_select.value = opt          # triggers _switch_type → _render
+        if focus_handle:
+            self._select_handle(focus_handle)
+
+    def _update_back_btn(self):
+        if self.back_btn is not None:
+            self.back_btn.visible = bool(self._nav_history)
+
+    def _current_focus_handle(self) -> str | None:
+        if self.table is None or not self.table.selection:
+            return None
+        df = self.table.value
+        irow = self.table.selection[0]
+        if irow < len(df):
+            return df.iat[irow, df.columns.get_loc("object_id")]
+        return None
+
+    def _select_handle(self, handle: str):
+        if self.table is None:
+            return
+        df = self.table.value
+        idxs = list(df.index[df["object_id"] == handle])
+        if idxs:
+            self.table.selection = [int(idxs[0])]
+
+    # ------------------------------------------------------------------
+    # Delete
+    # ------------------------------------------------------------------
+
+    def _delete(self, *_):
+        if self.table is None:
+            return
+        df = self.table.value
+        refused = []
+        for irow in sorted(self.table.selection, reverse=True):
+            handle = df.iat[irow, df.columns.get_loc("object_id")]
+            obj = self.reader._by_handle.get(handle)
+            if obj is None:
+                continue
+            if obj.iddObject().name() in TOPOLOGY:
+                refused.append(obj.nameString() or handle)
+                continue
+            obj.remove()
+        self.reader = ModelReader(
+            self.model, types=self._types, show_topology=self._show_topology
+        )
+        self._nav_history.clear()
+        self._update_back_btn()
+        self._refresh_type_select()
+        self._switch_type()     # clears status
+        if refused:
+            self._toast(
+                f"Refused: {', '.join(refused)} — topology objects must be removed "
+                "by deleting the owning HVAC component.",
+                alert_type="warning",
+            )
+
+    # ------------------------------------------------------------------
+    # Save / Revert
+    # ------------------------------------------------------------------
+
+    def _save(self, *_):
+        path = getattr(self.model, "_path", None)
+        if path is None:
+            self._toast(
+                "Cannot save: model has no file path. Call model.save(path) manually.",
+                alert_type="warning",
+            )
+            return
+        if not self.live:
+            self.writeback.commit()
+        try:
+            self.model.save(path, overwrite=True)
+        except Exception as exc:
+            self._show_error(f"**Save failed**\n\n{exc}")
+            return
+        self.pending.clear()
+        self._toast(f"Saved to {path}", alert_type="success")
+
+    def _revert(self, *_):
+        path = getattr(self.model, "_path", None)
+        if path is None:
+            self._toast("Cannot revert: model has no file path.")
+            return
+        from ..model import Model
+        self.model = Model.load(path)
+        self.pending.clear()
+        self.reader = ModelReader(
+            self.model, types=self._types, show_topology=self._show_topology
+        )
+        self._nav_history.clear()
+        self._update_back_btn()
+        self._refresh_type_select()
+        self._switch_type()
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    def _table_kwargs(self, cfg: dict) -> dict:
+        # "checkbox" gives the visible selection column. selectableRowsRangeMode
+        # "click" makes Tabulator wire shift+click range selection onto the
+        # checkboxes (its default "drag" does not), so we get an obvious
+        # checkbox AND shift/ctrl range selection, synced back via selection.
+        kwargs: dict = dict(
+            selectable="checkbox",
+            configuration={"selectableRowsRangeMode": "click"},
+            show_index=False,
+            frozen_columns=["object_name"],
+            header_filters=True,
+            layout="fit_data_fill",
+            height=self.height,
+            titles=cfg["titles"],
+            editors=cfg["editors"],
+            formatters=cfg["formatters"],
+            widths=cfg["widths"],
+            hidden_columns=["object_id", "field_0"],
+            sizing_mode="stretch_width",
+        )
+        if self.page_size is not None:
+            kwargs["page_size"] = self.page_size
+            kwargs["pagination"] = "local"
+        return kwargs
+
+    # ------------------------------------------------------------------
+    # Status bar + cell helpers (used by WriteBack)
+    # ------------------------------------------------------------------
+
+    def _show_status(self, msg: str, alert_type: str):
+        if self.status is None:
+            return
+        self.status.alert_type = alert_type
+        self.status.object = msg
+        if self._status_bar is not None:
+            self._status_bar.visible = True
+
+    def _show_error(self, msg: str):
+        self._show_status(msg, "danger")
+
+    def _show_info(self, msg: str):
+        self._show_status(msg, "success")
+
+    def _clear_status(self):
+        if self.status is not None:
+            self.status.object = ""
+        if self._status_bar is not None:
+            self._status_bar.visible = False
+
+    def _revert_cell(self, irow: int, col: str, old):
+        self._patch_cells(col, [(irow, old)])
+
+    def _patch_cells(self, col: str, updates: list[tuple[int, object]]):
+        """Write values into grid cells without re-triggering on_edit."""
+        if self.table is None or not updates:
+            return
+        try:
+            self.table.patch({col: list(updates)})
+        except Exception:
+            df = self.table.value
+            cidx = df.columns.get_loc(col)
+            for irow, value in updates:
+                df.iat[irow, cidx] = value
+            self.table.value = df
+
+    def _option_for(self, otype: str) -> str | None:
+        prefix = otype + "  ("
+        for opt in self.type_select.options:
+            if opt.startswith(prefix):
+                return opt
+        return None
+
+    def _refresh_type_select(self):
+        """Rebuild the type sidebar after structural changes (delete, revert)."""
+        counts = self.reader.type_counts()
+        options = [f"{t}  ({n})" for t, n in counts]
+        self._all_type_options = options
+        current = self.type_select.value
+        # Re-apply the active search filter if any.
+        query = (self.type_search.value or "").strip().lower() if self.type_search else ""
+        filtered = [o for o in options if query in o.lower()] if query else options
+        self.type_select.options = filtered
+        if current not in filtered:
+            self.type_select.value = filtered[0] if filtered else None
+
+    def _toggle_sidebar(self, *_):
+        expanded = self._sidebar_col.visible
+        self._sidebar_col.visible = not expanded
+        self.sidebar_toggle.name = "▶" if expanded else "◀"
+
+    def _filter_types(self, *_):
+        query = (self.type_search.value or "").strip().lower()
+        if query:
+            filtered = [o for o in self._all_type_options if query in o.lower()]
+        else:
+            filtered = list(self._all_type_options)
+        current = self.type_select.value
+        self.type_select.options = filtered
+        if filtered:
+            self.type_select.value = current if current in filtered else filtered[0]
+
+    def _toast(self, msg: str, alert_type: str = "primary"):
+        self._show_status(msg, alert_type)

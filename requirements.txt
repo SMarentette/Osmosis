@@ -1,3 +1,5 @@
 openstudio
 pytest
 git c
+panel
+watchfiles

@@ -40,6 +40,12 @@ def _handle_payload(payload: str) -> None:
     except (ValueError, TypeError):
         return
 
+    # Floor-plan space assignments route to their own handler.
+    if msg.get("kind") == "fp_assign":
+        from .floor_plan import _osmosis_fp_apply
+        _osmosis_fp_apply(msg)
+        return
+
     fid = msg.get("fid")
     value = msg.get("value", "")
     if not fid:

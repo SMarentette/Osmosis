@@ -13,6 +13,7 @@ from .manager import ComponentManager
 # Import custom wrappers to register them
 from .space import Space
 from .space_type import SpaceType
+from .construction_set import DefaultConstructionSet
 from .thermal_zone import ThermalZone
 from .building_story import BuildingStory
 from .additional_properties import AdditionalProperties
@@ -68,6 +69,19 @@ from .air_loop_hvac_dedicated_outdoor_air_system import (
     AirLoopHVACDedicatedOutdoorAirSystem,
 )
 from .schedules import create_daily_schedule, create_ruleset_schedule
+from .standards import Standards, SpaceTemplates, ScheduleTemplates
+
+# ---- Type namespace on OsmObject -------------------------------------------
+# Allows readable type references in collect_by_name and get_by_name:
+#   model.collect_by_name(OsmObject.Space, ["Room 1", "Room 2"])
+OsmObject.Space = Space                                          # type: ignore[attr-defined]
+OsmObject.SpaceType = SpaceType                                  # type: ignore[attr-defined]
+OsmObject.ThermalZone = ThermalZone                              # type: ignore[attr-defined]
+OsmObject.PlantLoop = PlantLoop                                  # type: ignore[attr-defined]
+OsmObject.AirLoopHVAC = AirLoopHVAC                             # type: ignore[attr-defined]
+OsmObject.ScheduleRuleset = ScheduleRuleset                      # type: ignore[attr-defined]
+OsmObject.BuildingStory = BuildingStory                          # type: ignore[attr-defined]
+# ----------------------------------------------------------------------------
 
 # Suppress SWIG memory leak warnings
 warnings.filterwarnings("ignore", message="swig/python detected a memory leak")
@@ -81,6 +95,7 @@ __all__ = [
     "ComponentManager",
     "Space",
     "SpaceType",
+    "DefaultConstructionSet",
     "ThermalZone",
     "BuildingStory",
     "AdditionalProperties",
@@ -134,6 +149,9 @@ __all__ = [
     "AirLoopHVACDedicatedOutdoorAirSystem",
     "create_daily_schedule",
     "create_ruleset_schedule",
+    "Standards",
+    "SpaceTemplates",
+    "ScheduleTemplates",
     "wrap",
     "wrap_collection",
     "register_custom_wrapper",

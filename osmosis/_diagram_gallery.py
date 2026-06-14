@@ -52,6 +52,10 @@ def _render_item_html(obj, diagram_id: str, width) -> str:
         from .loop_diagram import render_doas
 
         diagram = render_doas(raw, width=width, diagram_id=diagram_id)
+    elif cls in ("ScheduleRuleset", "ScheduleConstant"):
+        from .schedule_diagram import render_schedule
+
+        diagram = render_schedule(raw, width=width, diagram_id=diagram_id)
 
     if diagram is not None:
         # Cap the displayed width to the diagram's natural pixel width so a
@@ -84,6 +88,8 @@ def _item_label(obj) -> tuple[str, str]:
         "PlantLoop": "Plant Loop",
         "AirLoopHVAC": "Air Loop",
         "AirLoopHVACDedicatedOutdoorAirSystem": "DOAS",
+        "ScheduleRuleset": "Schedule",
+        "ScheduleConstant": "Schedule",
     }.get(cls, cls)
     return name or type_label, type_label
 

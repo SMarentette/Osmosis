@@ -193,19 +193,54 @@ def _component_fields(raw) -> list[tuple[str, str]]:
     return fields
 
 
+# Fallback unit lookup when IddField.units() is unavailable in the Python binding.
+# Order matters: more specific patterns come first.
+_FIELD_UNIT_HINTS: list[tuple[str, str]] = [
+    ("temperature",    "C"),
+    ("humidity ratio", "kgWater/kgDryAir"),
+    ("mass flow rate", "kg/s"),
+    ("flow rate",      "m3/s"),
+    ("pressure",       "Pa"),
+    ("capacity",       "W"),
+    ("rated power",    "W"),
+    ("fan power",      "W"),
+]
+
+
 def _field_unit_str(idd, i: int) -> str:
-    """Return the E+ SI unit string for IDD field index *i*, or ``''``."""
+    """Return the E+ SI unit string for IDD field index *i*, or ``''``.
+
+    Tries the IDD binding's ``units()`` accessor first; falls back to a
+    field-name pattern table so units are populated even when the Python
+    binding does not expose ``IddField.units()``.
+    """
     try:
         opt = idd.getField(i)
         if not opt.is_initialized():
             return ""
         fobj = opt.get()
-        u = fobj.units()
-        if hasattr(u, "is_initialized"):
-            return u.get() if u.is_initialized() else ""
-        return str(u) if u else ""
+        # Primary: IDD-reported unit (handles OptionalString or plain str)
+        try:
+            u = fobj.units()
+            if hasattr(u, "is_initialized"):
+                result = u.get() if u.is_initialized() else ""
+            else:
+                result = str(u) if u else ""
+            if result:
+                return result
+        except (AttributeError, Exception):
+            pass
+        # Fallback: derive from field name
+        try:
+            name = fobj.name().lower()
+        except (AttributeError, Exception):
+            return ""
+        for substr, unit in _FIELD_UNIT_HINTS:
+            if substr in name:
+                return unit
     except (AttributeError, Exception):
-        return ""
+        pass
+    return ""
 
 
 def _component_fields_editable(
@@ -2284,6 +2319,7 @@ _CSS = """
   margin: 0 3px; flex: none; }}
 .osm-loop .toolbar .unit-btn.active {{ background: #2563eb; color: #fff;
   border-color: #1d4ed8; }}
+.osm-loop .val-unit {{ color: #94a3b8; font-size: 10px; font-weight: 400; }}
 """
 
 _JS = r"""
@@ -2351,7 +2387,7 @@ _JS = r"""
     var e = _convEntry(unit, fname, mode);
     if (!e) return s;
     var val = (e[0] === 'temp_f') ? num * 1.8 + 32 : num * e[0];
-    return val.toFixed(e[2]) + ' ' + e[1];
+    return val.toFixed(e[2]);
   }}
 
   function convertBack(dispVal, unit, fname, mode) {{
@@ -2367,6 +2403,14 @@ _JS = r"""
     return String(val);
   }}
 
+  // Returns the unit label for the current mode — placed in the field name column.
+  function activeUnitLabel(unit, fname, mode) {{
+    if (!unit) return '';
+    if (mode === 0) return unit;
+    var e = _convEntry(unit, fname, mode);
+    return e ? e[1] : unit;
+  }}
+
   function fieldsTable(fields, fieldIds, fieldUnits, limit, editable) {{
     if (!fields.length) return '';
     var rows = fields;
@@ -2378,13 +2422,16 @@ _JS = r"""
     rows.forEach(function(f, i) {{
       var fid = ids[i];
       var unit = units[i] || '';
-      var dispVal = convertFwd(f[1], unit, f[0], unitMode);
+      var ulabel = activeUnitLabel(unit, f[0], unitMode);
+      var keyHtml = esc(f[0])
+        + (ulabel ? ' <span class="val-unit">[' + esc(ulabel) + ']</span>' : '');
+      var val = convertFwd(f[1], unit, f[0], unitMode);
       var valCell = (editable && fid)
         ? '<input class="fed" data-fid="' + esc(fid) + '" data-unit="' + esc(unit)
-            + '" data-fname="' + esc(f[0]) + '" value="' + esc(dispVal)
+            + '" data-fname="' + esc(f[0]) + '" value="' + esc(val)
             + '" title="Press Enter or Tab to apply">'
-        : esc(dispVal);
-      html += '<tr><td class="k">' + esc(f[0]) + '</td><td class="v">' + valCell + '</td></tr>';
+        : esc(val);
+      html += '<tr><td class="k">' + keyHtml + '</td><td class="v">' + valCell + '</td></tr>';
     }});
     html += '</table>';
     if (more) html += '<div class="more">+' + more + ' more field' + (more>1?'s':'') + ' — click to view</div>';

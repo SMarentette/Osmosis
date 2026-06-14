@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 import inspect
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
+
+if TYPE_CHECKING:
+    from .space import Space
+    from .space_type import SpaceType
+    from .thermal_zone import ThermalZone
+    from .plant_loop import PlantLoop
+    from .air_loop import AirLoopHVAC
+    from .schedule_ruleset import ScheduleRuleset
+    from .building_story import BuildingStory
 
 _T = TypeVar("_T", bound="OsmObject")
 
@@ -30,6 +39,18 @@ class OsmObject:
     _getter_maps: dict[type, dict[str, str]] = {}
     _setter_maps: dict[type, dict[str, str]] = {}
     _autosize_maps: dict[type, dict[str, str]] = {}
+
+    if TYPE_CHECKING:
+        # Wrapper-class references attached in osmosis/__init__.py so readable
+        # type tokens like ``OsmObject.Space`` resolve for type checkers, e.g.
+        # ``model.collect_by_name(OsmObject.Space, [...])``.
+        Space: type[Space]
+        SpaceType: type[SpaceType]
+        ThermalZone: type[ThermalZone]
+        PlantLoop: type[PlantLoop]
+        AirLoopHVAC: type[AirLoopHVAC]
+        ScheduleRuleset: type[ScheduleRuleset]
+        BuildingStory: type[BuildingStory]
 
     def __init__(self, os_obj: Any):
         """

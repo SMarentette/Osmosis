@@ -89,6 +89,51 @@ class DefaultScheduleSet(OsmObject):
     ) -> None:
         self._os_obj.setHotWaterEquipmentSchedule(schedule.raw)
 
+    def assigned_schedules(self) -> list[ScheduleObject]:
+        """Every distinct schedule attached to this set, in slot order."""
+        getters = (
+            "hoursOfOperationSchedule",
+            "numberofPeopleSchedule",
+            "peopleActivityLevelSchedule",
+            "lightingSchedule",
+            "electricEquipmentSchedule",
+            "gasEquipmentSchedule",
+            "hotWaterEquipmentSchedule",
+            "infiltrationSchedule",
+            "steamEquipmentSchedule",
+            "otherEquipmentSchedule",
+        )
+        schedules: list[ScheduleObject] = []
+        seen: set[str] = set()
+        for getter in getters:
+            method = getattr(self._os_obj, getter, None)
+            if method is None:
+                continue
+            optional = method()
+            if not optional.is_initialized():
+                continue
+            raw = optional.get()
+            handle = str(raw.handle())
+            if handle in seen:
+                continue
+            seen.add(handle)
+            schedules.append(wrap(raw))  # type: ignore[arg-type]
+        return schedules
+
+    def show(self) -> None:
+        """Plot every schedule in this set in a Jupyter notebook.
+
+        Renders a searchable gallery: a list of the set's schedules on the
+        left, each plotted as a 24-hour step chart (with Weekday / Saturday /
+        Sunday toggles) on the right — the same browsing pattern as
+        ``model.thermal_zones.show()``.
+        """
+        from ._diagram_gallery import DiagramCollection
+
+        collection = DiagramCollection(self.assigned_schedules())
+        collection._gallery_title = f"{self.name or 'Schedule Set'} — Schedules"
+        collection.show()
+
     def _repr_html_(self) -> str:
         """Rich Jupyter display showing schedule set details."""
         try:
