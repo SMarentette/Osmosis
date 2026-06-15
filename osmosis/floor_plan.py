@@ -16,10 +16,14 @@ HTML/SVG/JS — no dependencies.
 
 from __future__ import annotations
 
+import base64
 import html
 import json
+import shutil
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
 _PALETTE = [
     "#5B8DEF", "#34C39A", "#F5B83D", "#EE6C6C", "#9B7BF2",
@@ -77,6 +81,118 @@ THEMES = {
 
 def _esc(text: str) -> str:
     return html.escape(str(text), quote=True)
+
+
+# --------------------------------------------------------------------------- #
+# PDF overlay  (shares the ./overlay/ folder + format with epout's
+# LightingTakeoff, so a drawing aligned in one tool shows up in the other)
+# --------------------------------------------------------------------------- #
+
+
+def _notebook_dir() -> Path:
+    """Best-effort: the directory containing the running notebook."""
+    try:
+        from IPython import get_ipython  # type: ignore[import]
+        ip = get_ipython()
+        if ip is not None:
+            # VS Code injects __vsc_ipynb_file__ into the user namespace.
+            nb_path = ip.user_ns.get("__vsc_ipynb_file__")
+            if nb_path:
+                return Path(nb_path).parent
+    except Exception:
+        pass
+    return Path.cwd()
+
+
+def _overlay_dir(base: Path | None = None) -> Path:
+    d = (base or _notebook_dir()) / "overlay"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _overlay_config_path(base: Path | None = None) -> Path:
+    return _overlay_dir(base) / "overlay-config.json"
+
+
+def _read_json(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def _write_json(path: Path, data: dict) -> None:
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def _safe_file_name(value: str) -> str:
+    invalid = set('<>:"/\\|?*')
+    cleaned = "".join("_" if ch in invalid else ch for ch in value).strip()
+    return cleaned or "level"
+
+
+def _normalize_overlay(entry: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": entry.get("id") or ("ov" + uuid.uuid4().hex[:8]),
+        "pdf_file": entry.get("pdf_file", ""),
+        "filename": entry.get("filename", entry.get("pdf_file", "")),
+        "page_index": int(entry.get("page_index", 0)),
+        "dpi": float(entry.get("dpi", 150.0)),
+        "offset_x": float(entry.get("offset_x", 0.0)),
+        "offset_y": float(entry.get("offset_y", 0.0)),
+        # Non-uniform scale + rotation — same transform model as epout's
+        # LightingTakeoff, so a sheet aligned in either tool matches in both.
+        # Legacy single "scale" maps onto both axes.
+        "scale_x": float(entry.get("scale_x", entry.get("scale", 1.0))),
+        "scale_y": float(entry.get("scale_y", entry.get("scale", 1.0))),
+        "rotation": float(entry.get("rotation", 0.0)),
+        "opacity": float(entry.get("opacity", 0.55)),
+        "locked": bool(entry.get("locked", False)),
+    }
+
+
+def _load_overlays(base: Path | None = None) -> dict[str, list[dict[str, Any]]]:
+    """level -> list of overlay entries, migrating the legacy single-dict form."""
+    raw_levels = _read_json(_overlay_config_path(base)).get("levels", {})
+    out: dict[str, list[dict[str, Any]]] = {}
+    for level, value in (raw_levels or {}).items():
+        entries = value if isinstance(value, list) else [value]
+        out[level] = [_normalize_overlay(e) for e in entries if e]
+    return out
+
+
+def _save_overlays(overlays: dict[str, list[dict[str, Any]]], base: Path | None = None) -> None:
+    _write_json(_overlay_config_path(base), {"levels": overlays})
+
+
+def _render_overlay_png_b64(
+    pdf_path: Path, page_index: int, dpi: float
+) -> tuple[str, int, int] | None:
+    """Render one PDF page to a base64 PNG data URI.
+
+    Returns ``(data_uri, page_index, page_count)`` (page_index clamped to a
+    valid page), or ``None`` when PyMuPDF is missing or the PDF can't be read.
+    """
+    try:
+        import fitz  # PyMuPDF
+    except ImportError:
+        return None
+    if not pdf_path.exists():
+        return None
+    try:
+        with fitz.open(pdf_path) as doc:
+            page_count = doc.page_count
+            if page_index < 0 or page_index >= page_count:
+                page_index = 0
+            page = doc.load_page(page_index)
+            pixmap = page.get_pixmap(dpi=max(int(round(dpi)), 1), alpha=False)
+            png = pixmap.tobytes("png")
+    except Exception:
+        return None
+    uri = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+    return uri, page_index, page_count
 
 
 # --------------------------------------------------------------------------- #
@@ -442,16 +558,79 @@ _CSS = """
 #{wid} .lg-item .nm {{ overflow: hidden; text-overflow: ellipsis;
   white-space: nowrap; }}
 
+/* ---- PDF overlay panel (right side, below legend) ---- */
+#{wid} .fp-ov-sec {{ flex: none; border-top: 1px solid {border};
+  display: flex; flex-direction: column; max-height: 46%; }}
+#{wid} .fp-ov-sec.fp-collapsed {{ max-height: none; }}
+#{wid} .fp-ov-head {{ cursor: pointer; user-select: none; }}
+#{wid} .fp-ov-head:hover {{ color: {accent}; }}
+#{wid} .fp-ov-caret {{ display: inline-block; transition: transform .12s; font-size: 9px;
+  color: {faint}; }}
+#{wid} .fp-ov-sec:not(.fp-collapsed) .fp-ov-caret {{ transform: rotate(90deg); }}
+#{wid} .fp-ov-sec.fp-collapsed .fp-ov-body {{ display: none; }}
+#{wid} .fp-ov-body {{ overflow-y: auto; padding: 0 12px 12px; }}
+#{wid} .fp-ov-level {{ color: {accent}; font-weight: 600; text-transform: none;
+  letter-spacing: 0; }}
+#{wid} .fp-ov-upload {{ display: flex; gap: 6px; align-items: center; margin-bottom: 7px; }}
+#{wid} .fp-ov-page-lbl {{ font-size: 11px; color: {muted}; white-space: nowrap; }}
+#{wid} .fp-ov-page-in {{ width: 42px; background: {input_bg}; color: {text};
+  border: 1px solid {border2}; border-radius: 6px; padding: 4px 5px; font-size: 12px; }}
+#{wid} .fp-ov-add {{ flex: 1; cursor: pointer; border: 1px solid {accent_border};
+  background: {accent_soft}; color: {accent}; border-radius: 8px; padding: 5px 8px;
+  font-size: 12px; font-weight: 600; }}
+#{wid} .fp-ov-add:hover {{ border-color: {accent}; }}
+#{wid} .fp-ov-status {{ font-size: 11px; color: {muted}; margin-bottom: 7px; }}
+#{wid} .fp-ov-status.loaded {{ color: {accent}; }}
+#{wid} .fp-ov-item {{ display: flex; align-items: center; gap: 6px; padding: 5px 7px;
+  border: 1px solid {border2}; border-radius: 8px; margin-bottom: 5px; cursor: pointer;
+  font-size: 11.5px; }}
+#{wid} .fp-ov-item.sel {{ border-color: {accent}; box-shadow: inset 0 0 0 1px {accent_border};
+  background: {accent_soft}; }}
+#{wid} .fp-ov-item .nm {{ flex: 1; min-width: 0; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; color: {text2}; }}
+#{wid} .fp-ov-item .pg {{ color: {muted}; }}
+#{wid} .fp-ov-item .lk {{ color: {faint}; }}
+#{wid} .fp-ov-item .rm {{ cursor: pointer; border: none; background: transparent;
+  color: {faint}; font-size: 13px; padding: 0 2px; }}
+#{wid} .fp-ov-item .rm:hover {{ color: #e0556b; }}
+#{wid} .fp-ov-align {{ border: 1px solid {border}; border-radius: 9px; padding: 8px 9px;
+  margin-top: 4px; }}
+#{wid} .fp-ov-editbar {{ display: flex; align-items: center; gap: 7px; margin-bottom: 6px; }}
+#{wid} .fp-ov-lock {{ cursor: pointer; border: 1px solid {border2}; background: {chip_bg};
+  color: {text}; border-radius: 8px; padding: 4px 11px; font-size: 12px; font-weight: 600; }}
+#{wid} .fp-ov-lock.editing {{ border-color: {accent}; background: {accent_soft}; color: {accent}; }}
+#{wid} .fp-ov-lockstate {{ font-size: 11px; color: {muted}; }}
+#{wid} .fp-ov-edit label {{ display: block; font-size: 11px; color: {muted}; margin: 7px 0 3px; }}
+#{wid} .fp-ov-edit input[type=range] {{ width: 100%; accent-color: {accent}; }}
+#{wid} .fp-ov-pagebar {{ font-size: 11px; color: {muted}; display: flex; align-items: center;
+  gap: 5px; margin: 7px 0 2px; }}
+#{wid} .fp-ov-pagebar button {{ cursor: pointer; border: 1px solid {border2}; background: {chip_bg};
+  color: {text}; border-radius: 6px; padding: 1px 8px; }}
+#{wid} .fp-ov-pagenum {{ width: 40px; background: {input_bg}; color: {text};
+  border: 1px solid {border2}; border-radius: 6px; padding: 2px 4px; font-size: 11px;
+  text-align: center; }}
+#{wid} .fp-ov-rotate, #{wid} .fp-ov-nudge {{ font-size: 11px; color: {muted}; margin-top: 7px; }}
+#{wid} .fp-ov-rotate button, #{wid} .fp-ov-nudge button {{ cursor: pointer;
+  border: 1px solid {border2}; background: {chip_bg}; color: {text};
+  border-radius: 6px; padding: 2px 7px; margin: 2px 2px 0 0; }}
+#{wid} .fp-ov-rotate button:hover, #{wid} .fp-ov-nudge button:hover {{ border-color: {accent}; color: {accent}; }}
+#{wid} .fp-ov-hint {{ font-size: 10.5px; color: {faint}; margin-top: 9px; }}
+#{wid} .fp-ov-hint code {{ background: {hover}; padding: 1px 4px; border-radius: 3px; }}
+#{wid} image.fp-ov-img {{ pointer-events: none; }}
+
 /* ---- empty state ---- */
 #{wid} .fp-empty {{ padding: 40px; color: {muted}; text-align: center; }}
 """
 
-_JS = r"""
-(function() {{
-  var root = document.getElementById("{wid}");
-  if (!root) return;
-  var data = JSON.parse(root.querySelector('script.fp-data').textContent);
-  var meta = JSON.parse(root.querySelector('script.fp-meta').textContent);
+_ESM = r"""
+function render({ model, el }) {
+  var root = el;
+  root.id = model.get("wid");          // CSS is scoped to this id
+  root.innerHTML = model.get("inner_html");
+  var P = model.get("payload");
+  var data = P.info;
+  var meta = { additional_prop_names: P.additional_prop_names };
+  var W = P.width, H = P.height;
   var stage = root.querySelector('.fp-stage');
   var svg = root.querySelector('svg.fp-svg');
   var vp = root.querySelector('.fp-vp');
@@ -459,95 +638,154 @@ _JS = r"""
   var legendTitle = root.querySelector('.fp-legend-title');
   var legendBody = root.querySelector('.fp-legend-body');
   var listEl = root.querySelector('.fp-list');
-  var PALETTE = {palette_json};
-  var NONE_COLOR = "{none_color}";
+  var ovLayer = root.querySelector('.fp-ov-layer');
+  var PALETTE = P.palette;
+  var NONE_COLOR = P.none_color;
   var selCid = null;
-  var colorMap = {{}};
+  var colorMap = {};
   var cbKey = 'type', cbProp = '';
-  var hiddenVals = {{}};
+  var hiddenVals = {};
 
-  function esc(s) {{ var d = document.createElement('div'); d.textContent = s; return d.innerHTML; }}
+  // ---------- PDF overlays (per level) ----------
+  var overlays = {};
+  Object.keys(P.overlays || {}).forEach(function(lv) {
+    var v = P.overlays[lv];
+    overlays[lv] = Array.isArray(v) ? v : (v ? [v] : []);
+  });
+  var selectedOverlayId = null;
+  function sendToKernel(obj) { model.send(obj); return true; }
+  function curOvList() { var lv = currentLevel(); if (!overlays[lv]) overlays[lv] = []; return overlays[lv]; }
+  function selectedOv() {
+    var list = curOvList();
+    for (var i = 0; i < list.length; i++) if (list[i].id === selectedOverlayId) return list[i];
+    return null;
+  }
+  function renderOverlays() {
+    if (!ovLayer) return;
+    ovLayer.innerHTML = '';
+    var NS = 'http://www.w3.org/2000/svg';
+    (overlays[currentLevel()] || []).forEach(function(ov) {
+      if (!ov.uri) return;
+      // Identical transform to epout's LightingTakeoff so a sheet aligned in
+      // either tool renders in the same place: non-uniform scale, then rotate
+      // about the image centre.
+      var sx = ov.scale_x || ov.scale || 1;
+      var sy = ov.scale_y || ov.scale || 1;
+      var rot = ov.rotation || 0;
+      var imgW = W * sx, imgH = H * sy;
+      var g = document.createElementNS(NS, 'g');
+      g.setAttribute('transform',
+        'translate(' + ov.offset_x + ',' + ov.offset_y + ') ' +
+        'translate(' + (imgW / 2) + ',' + (imgH / 2) + ') ' +
+        'rotate(' + rot + ') ' +
+        'translate(' + (-imgW / 2) + ',' + (-imgH / 2) + ')');
+      var img = document.createElementNS(NS, 'image');
+      img.setAttribute('class', 'fp-ov-img');
+      img.setAttributeNS('http://www.w3.org/1999/xlink', 'href', ov.uri);
+      img.setAttribute('href', ov.uri);
+      img.setAttribute('x', 0); img.setAttribute('y', 0);
+      img.setAttribute('width', imgW); img.setAttribute('height', imgH);
+      img.setAttribute('opacity', ov.opacity);
+      img.setAttribute('preserveAspectRatio', 'none');
+      g.appendChild(img);
+      ovLayer.appendChild(g);
+    });
+  }
+  function persistOverlays() {
+    var out = {};
+    Object.keys(overlays).forEach(function(lv) {
+      out[lv] = (overlays[lv] || []).map(function(o) {
+        return { id: o.id, offset_x: o.offset_x, offset_y: o.offset_y,
+                 scale_x: (o.scale_x || o.scale || 1), scale_y: (o.scale_y || o.scale || 1),
+                 rotation: (o.rotation || 0), opacity: o.opacity, locked: !!o.locked };
+      });
+    });
+    sendToKernel({ kind: 'fp_overlay_save', overlays: out });
+  }
+
+  function esc(s) { var d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
 
   // ---------- camera ----------
   // The viewBox is sized to the stage's pixel aspect at init, so fitting the
   // level's content leaves no letterbox dead space. Geometry stays in building
   // coords inside the vp group; the camera is the vp transform.
   var scale = 1, tx = 0, ty = 0;
-  function apply() {{ vp.setAttribute('transform', 'translate(' + tx + ' ' + ty + ') scale(' + scale + ')'); }}
-  function vbSize() {{
+  function apply() { vp.setAttribute('transform', 'translate(' + tx + ' ' + ty + ') scale(' + scale + ')'); }
+  function vbSize() {
     var vb = svg.viewBox.baseVal;
-    return {{ w: vb.width, h: vb.height }};
-  }}
-  function toSvg(evt) {{
+    return { w: vb.width, h: vb.height };
+  }
+  function toSvg(evt) {
     var p = svg.createSVGPoint(); p.x = evt.clientX; p.y = evt.clientY;
     return p.matrixTransform(svg.getScreenCTM().inverse());
-  }}
-  function zoomAt(factor, sx, sy) {{
+  }
+  function zoomAt(factor, sx, sy) {
     var X = (sx - tx) / scale, Y = (sy - ty) / scale;
     scale = Math.max(0.05, Math.min(500, scale * factor));
     tx = sx - scale * X; ty = sy - scale * Y; apply();
-  }}
-  function animateTo(s1, tx1, ty1, ms) {{
+  }
+  function animateTo(s1, tx1, ty1, ms) {
     var s0 = scale, tx0 = tx, ty0 = ty, t0 = performance.now();
-    function step(t) {{
+    function step(t) {
       var k = Math.min(1, (t - t0) / ms);
       var e = 1 - Math.pow(1 - k, 3);
       scale = s0 + (s1 - s0) * e; tx = tx0 + (tx1 - tx0) * e; ty = ty0 + (ty1 - ty0) * e;
       apply();
       if (k < 1) requestAnimationFrame(step);
-    }}
+    }
     requestAnimationFrame(step);
-  }}
-  function focusBox(bx, by, bw, bh, frac, animate) {{
+  }
+  function focusBox(bx, by, bw, bh, frac, animate) {
     var vb = vbSize();
     var s = Math.min(vb.w / Math.max(bw, 0.01), vb.h / Math.max(bh, 0.01)) * frac;
     s = Math.max(0.05, Math.min(500, s));
     var tx1 = vb.w / 2 - s * (bx + bw / 2);
     var ty1 = vb.h / 2 - s * (by + bh / 2);
     if (animate) animateTo(s, tx1, ty1, 260);
-    else {{ scale = s; tx = tx1; ty = ty1; apply(); }}
-  }}
-  function visibleLevelGroup() {{
+    else { scale = s; tx = tx1; ty = ty1; apply(); }
+  }
+  function visibleLevelGroup() {
     var g = null;
-    root.querySelectorAll('.fp-level').forEach(function(el) {{
+    root.querySelectorAll('.fp-level').forEach(function(el) {
       if (el.style.display !== 'none') g = g || el;
-    }});
+    });
     return g;
-  }}
-  function fitContent(animate) {{
+  }
+  function fitContent(animate) {
     var g = visibleLevelGroup();
     if (!g) return;
     var b;
-    try {{ b = g.getBBox(); }} catch (e) {{ return; }}
+    try { b = g.getBBox(); } catch (e) { return; }
     if (!b || !b.width || !b.height) return;
     focusBox(b.x, b.y, b.width, b.height, 0.92, !!animate);
-  }}
+  }
 
   // ---------- levels ----------
-  function setLevel(lv, opts) {{
-    opts = opts || {{}};
-    root.querySelectorAll('.fp-levels button').forEach(function(b) {{
+  function setLevel(lv, opts) {
+    opts = opts || {};
+    root.querySelectorAll('.fp-levels button').forEach(function(b) {
       b.classList.toggle('active', b.getAttribute('data-lv') === lv);
-    }});
-    root.querySelectorAll('.fp-level').forEach(function(g) {{
+    });
+    root.querySelectorAll('.fp-level').forEach(function(g) {
       g.style.display = (g.getAttribute('data-lv') === lv) ? '' : 'none';
-    }});
+    });
+    renderOverlays(); syncOverlayCtl();
     if (opts.fit !== false) fitContent(true);
-  }}
-  function currentLevel() {{
+  }
+  function currentLevel() {
     var b = root.querySelector('.fp-levels button.active');
     return b ? b.getAttribute('data-lv') : '';
-  }}
-  root.querySelectorAll('.fp-levels button').forEach(function(b) {{
-    b.onclick = function() {{ setLevel(b.getAttribute('data-lv')); }};
-  }});
+  }
+  root.querySelectorAll('.fp-levels button').forEach(function(b) {
+    b.onclick = function() { setLevel(b.getAttribute('data-lv')); };
+  });
 
   // ---------- inspector ----------
-  function kv(k, v) {{
+  function kv(k, v) {
     return '<div class="fp-kv"><span class="k">' + esc(k)
       + '</span><span class="v">' + esc(v || '—') + '</span></div>';
-  }}
-  function showInspect(info) {{
+  }
+  function showInspect(info) {
     var ft2 = info.area * 10.7639;
     var h = '<h4>' + esc(info.name) + '</h4>'
       + kv('Level', info.level)
@@ -557,105 +795,105 @@ _JS = r"""
     if (info.heating_plant) h += kv('Heating Plant', info.heating_plant);
     if (info.cooling_plant) h += kv('Cooling Plant', info.cooling_plant);
     if (info.construction_set) h += kv('Construction Set', info.construction_set);
-    var ap = info.additional_props || {{}};
-    Object.keys(ap).sort().forEach(function(k) {{ h += kv(k, ap[k]); }});
+    var ap = info.additional_props || {};
+    Object.keys(ap).sort().forEach(function(k) { h += kv(k, ap[k]); });
     inspect.innerHTML = h;
-  }}
+  }
 
   // ---------- selection (two-way) ----------
-  function select(cid, opts) {{
-    opts = opts || {{}};
-    if (selCid) {{
-      root.querySelectorAll('.sp[data-cid="' + selCid + '"]').forEach(function(el) {{ el.classList.remove('sel'); }});
+  function select(cid, opts) {
+    opts = opts || {};
+    if (selCid) {
+      root.querySelectorAll('.sp[data-cid="' + selCid + '"]').forEach(function(el) { el.classList.remove('sel'); });
       var prow = listEl.querySelector('.fp-row[data-cid="' + selCid + '"]');
       if (prow) prow.classList.remove('sel');
-    }}
+    }
     selCid = cid;
     var info = data[cid];
     if (!info) return;
-    if (info.level !== currentLevel()) setLevel(info.level, {{ fit: false }});
+    if (info.level !== currentLevel()) setLevel(info.level, { fit: false });
     var polys = root.querySelectorAll('.sp[data-cid="' + cid + '"]');
-    polys.forEach(function(el) {{ el.classList.add('sel'); }});
+    polys.forEach(function(el) { el.classList.add('sel'); });
     var row = listEl.querySelector('.fp-row[data-cid="' + cid + '"]');
-    if (row) {{
+    if (row) {
       row.classList.add('sel');
-      if (opts.scrollList) row.scrollIntoView({{ block: 'nearest' }});
-    }}
+      if (opts.scrollList) row.scrollIntoView({ block: 'nearest' });
+    }
     showInspect(info);
-    if (opts.focus && polys.length) {{
+    if (opts.focus && polys.length) {
       var bx = Infinity, by = Infinity, bX = -Infinity, bY = -Infinity;
-      polys.forEach(function(el) {{
+      polys.forEach(function(el) {
         var b = el.getBBox();
         bx = Math.min(bx, b.x); by = Math.min(by, b.y);
         bX = Math.max(bX, b.x + b.width); bY = Math.max(bY, b.y + b.height);
-      }});
+      });
       focusBox(bx, by, bX - bx, bY - by, 0.30, true);
-    }}
-  }}
+    }
+  }
 
-  root.querySelectorAll('.sp').forEach(function(el) {{
+  root.querySelectorAll('.sp').forEach(function(el) {
     var cid = el.getAttribute('data-cid');
-    el.addEventListener('click', function(e) {{
+    el.addEventListener('click', function(e) {
       e.stopPropagation();
-      select(cid, {{ scrollList: true }});
-    }});
+      select(cid, { scrollList: true });
+    });
     var info = data[cid];
     var t = document.createElementNS('http://www.w3.org/2000/svg', 'title');
     t.textContent = info.name + '  ·  ' + info.area.toFixed(1) + ' m²';
     el.appendChild(t);
-  }});
+  });
 
-  listEl.querySelectorAll('.fp-row').forEach(function(row) {{
-    row.addEventListener('click', function() {{
-      select(row.getAttribute('data-cid'), {{ focus: true }});
-    }});
-  }});
-  listEl.querySelectorAll('.fp-lvl-head').forEach(function(h) {{
-    h.addEventListener('click', function() {{ setLevel(h.getAttribute('data-lv')); }});
-  }});
+  listEl.querySelectorAll('.fp-row').forEach(function(row) {
+    row.addEventListener('click', function() {
+      select(row.getAttribute('data-cid'), { focus: true });
+    });
+  });
+  listEl.querySelectorAll('.fp-lvl-head').forEach(function(h) {
+    h.addEventListener('click', function() { setLevel(h.getAttribute('data-lv')); });
+  });
 
   // ---------- color by ----------
-  function getVal(info, key, prop) {{
+  function getVal(info, key, prop) {
     if (key === 'type') return info.type || '(None)';
     if (key === 'zone') return info.zone || '(None)';
     if (key === 'heating_plant') return info.heating_plant || '(None)';
     if (key === 'cooling_plant') return info.cooling_plant || '(None)';
     if (key === 'construction_set') return info.construction_set || '(None)';
-    if (key === 'additional_props') {{
-      var ap = info.additional_props || {{}};
+    if (key === 'additional_props') {
+      var ap = info.additional_props || {};
       return ap[prop] || '(None)';
-    }}
+    }
     return '(None)';
-  }}
-  function buildColorMap(key, prop) {{
+  }
+  function buildColorMap(key, prop) {
     var vals = [];
-    Object.keys(data).forEach(function(cid) {{
+    Object.keys(data).forEach(function(cid) {
       var v = getVal(data[cid], key, prop);
       if (vals.indexOf(v) < 0) vals.push(v);
-    }});
-    vals.sort(function(a, b) {{
+    });
+    vals.sort(function(a, b) {
       if (a === '(None)') return 1;
       if (b === '(None)') return -1;
-      return a.localeCompare(b, undefined, {{ numeric: true }});
-    }});
-    var cm = {{}}; var pi = 0;
-    vals.forEach(function(v) {{
+      return a.localeCompare(b, undefined, { numeric: true });
+    });
+    var cm = {}; var pi = 0;
+    vals.forEach(function(v) {
       cm[v] = (v === '(None)') ? NONE_COLOR : PALETTE[pi++ % PALETTE.length];
-    }});
+    });
     return cm;
-  }}
-  function applyColors() {{
-    root.querySelectorAll('.sp').forEach(function(el) {{
+  }
+  function applyColors() {
+    root.querySelectorAll('.sp').forEach(function(el) {
       var v = getVal(data[el.getAttribute('data-cid')], cbKey, cbProp);
       el.style.fill = colorMap[v] || NONE_COLOR;
       el.classList.toggle('off', !!hiddenVals[v]);
-    }});
-    listEl.querySelectorAll('.fp-row').forEach(function(row) {{
+    });
+    listEl.querySelectorAll('.fp-row').forEach(function(row) {
       var v = getVal(data[row.getAttribute('data-cid')], cbKey, cbProp);
       row.querySelector('.sw').style.background = colorMap[v] || NONE_COLOR;
-    }});
-  }}
-  function legendLabel(key, prop) {{
+    });
+  }
+  function legendLabel(key, prop) {
     if (key === 'type') return 'Space Types';
     if (key === 'zone') return 'Thermal Zones';
     if (key === 'heating_plant') return 'Heating Plants';
@@ -663,122 +901,294 @@ _JS = r"""
     if (key === 'construction_set') return 'Construction Sets';
     if (key === 'additional_props') return prop || 'Property';
     return 'Legend';
-  }}
-  function buildLegend() {{
-    hiddenVals = {{}};
+  }
+  function buildLegend() {
+    hiddenVals = {};
     legendTitle.textContent = legendLabel(cbKey, cbProp);
     var body = '';
-    Object.keys(colorMap).forEach(function(v) {{
+    Object.keys(colorMap).forEach(function(v) {
       body += '<div class="lg-item" data-val="' + esc(v) + '">'
         + '<span class="sw" style="background:' + colorMap[v] + '"></span>'
         + '<span class="nm" title="' + esc(v) + '">' + esc(v) + '</span></div>';
-    }});
+    });
     legendBody.innerHTML = body;
-    legendBody.querySelectorAll('.lg-item').forEach(function(item) {{
-      item.onclick = function() {{
+    legendBody.querySelectorAll('.lg-item').forEach(function(item) {
+      item.onclick = function() {
         var v = item.getAttribute('data-val');
         hiddenVals[v] = item.classList.toggle('off');
         applyColors();
-      }};
-    }});
-  }}
-  function recolor(key, prop) {{
+      };
+    });
+  }
+  function recolor(key, prop) {
     cbKey = key; cbProp = prop || '';
     colorMap = buildColorMap(cbKey, cbProp);
     buildLegend();
     applyColors();
-  }}
+  }
 
   var cbSelect = root.querySelector('.fp-cb-select');
   var propSelect = root.querySelector('.fp-prop-select');
-  (meta.additional_prop_names || []).forEach(function(p) {{
+  (meta.additional_prop_names || []).forEach(function(p) {
     var opt = document.createElement('option');
     opt.value = p; opt.textContent = p;
     propSelect.appendChild(opt);
-  }});
-  cbSelect.addEventListener('change', function() {{
+  });
+  cbSelect.addEventListener('change', function() {
     var key = cbSelect.value;
     var isProp = key === 'additional_props';
     propSelect.style.display = isProp ? '' : 'none';
     recolor(key, isProp ? propSelect.value : '');
-  }});
-  propSelect.addEventListener('change', function() {{
+  });
+  propSelect.addEventListener('change', function() {
     recolor('additional_props', propSelect.value);
-  }});
+  });
 
   // ---------- search ----------
   var search = root.querySelector('.fp-search');
   var noRes = root.querySelector('.fp-noresults');
-  search.addEventListener('input', function() {{
+  search.addEventListener('input', function() {
     var q = search.value.trim().toLowerCase();
     var hits = 0;
-    listEl.querySelectorAll('.fp-row').forEach(function(row) {{
+    listEl.querySelectorAll('.fp-row').forEach(function(row) {
       var info = data[row.getAttribute('data-cid')];
       var hay = (info.name + ' ' + (info.type || '') + ' ' + (info.zone || '')).toLowerCase();
       var hit = !q || hay.indexOf(q) >= 0;
       row.classList.toggle('hide', !hit);
       if (hit) hits++;
-    }});
+    });
     // Hide level headers whose rows are all filtered out.
-    listEl.querySelectorAll('.fp-lvl-head').forEach(function(h) {{
+    listEl.querySelectorAll('.fp-lvl-head').forEach(function(h) {
       var lv = h.getAttribute('data-lv');
       var any = listEl.querySelector('.fp-row[data-lv="' + (window.CSS && CSS.escape ? CSS.escape(lv) : lv) + '"]:not(.hide)');
       h.style.display = any ? '' : 'none';
-    }});
+    });
     if (noRes) noRes.style.display = (q && !hits) ? 'block' : 'none';
-    root.querySelectorAll('.sp').forEach(function(el) {{
+    root.querySelectorAll('.sp').forEach(function(el) {
       var info = data[el.getAttribute('data-cid')];
       var hay = (info.name + ' ' + (info.type || '') + ' ' + (info.zone || '')).toLowerCase();
       el.classList.toggle('dim', !!q && hay.indexOf(q) < 0);
-    }});
-  }});
+    });
+  });
 
   // ---------- labels ----------
   var lblChk = root.querySelector('.fp-labels');
-  lblChk.addEventListener('change', function() {{
-    root.querySelectorAll('.sp-lbl').forEach(function(t) {{
+  lblChk.addEventListener('change', function() {
+    root.querySelectorAll('.sp-lbl').forEach(function(t) {
       t.classList.toggle('hidden', !lblChk.checked);
-    }});
-  }});
+    });
+  });
+
+  // ---------- overlay show/hide + expander ----------
+  var ovShow = root.querySelector('.fp-ov-show');
+  function applyOverlayVisible() {
+    if (ovLayer) ovLayer.style.display = (ovShow && ovShow.checked) ? '' : 'none';
+  }
+  if (ovShow) ovShow.addEventListener('change', applyOverlayVisible);
+  var ovHead = root.querySelector('.fp-ov-head');
+  if (ovHead) ovHead.addEventListener('click', function() {
+    root.querySelector('.fp-ov-sec').classList.toggle('fp-collapsed');
+  });
 
   // ---------- pan / zoom ----------
-  svg.addEventListener('wheel', function(e) {{
+  svg.addEventListener('wheel', function(e) {
     e.preventDefault();
     var p = toSvg(e);
     zoomAt(e.deltaY < 0 ? 1.15 : 1 / 1.15, p.x, p.y);
-  }}, {{ passive: false }});
+  }, { passive: false });
   var drag = null;
-  svg.addEventListener('mousedown', function(e) {{
-    drag = {{ x: e.clientX, y: e.clientY, tx: tx, ty: ty }};
+  svg.addEventListener('mousedown', function(e) {
+    drag = { x: e.clientX, y: e.clientY, tx: tx, ty: ty };
     svg.classList.add('grabbing');
-  }});
-  window.addEventListener('mousemove', function(e) {{
+  });
+  window.addEventListener('mousemove', function(e) {
     if (!drag) return;
     var m = svg.getScreenCTM();
     tx = drag.tx + (e.clientX - drag.x) / m.a;
     ty = drag.ty + (e.clientY - drag.y) / m.d;
     apply();
-  }});
-  window.addEventListener('mouseup', function() {{ drag = null; svg.classList.remove('grabbing'); }});
-  root.querySelector('[data-z="in"]').onclick = function() {{ var v = vbSize(); zoomAt(1.25, v.w / 2, v.h / 2); }};
-  root.querySelector('[data-z="out"]').onclick = function() {{ var v = vbSize(); zoomAt(1 / 1.25, v.w / 2, v.h / 2); }};
-  root.querySelector('[data-z="fit"]').onclick = function() {{ fitContent(true); }};
+  });
+  window.addEventListener('mouseup', function() { drag = null; svg.classList.remove('grabbing'); });
+  root.querySelector('[data-z="in"]').onclick = function() { var v = vbSize(); zoomAt(1.25, v.w / 2, v.h / 2); };
+  root.querySelector('[data-z="out"]').onclick = function() { var v = vbSize(); zoomAt(1 / 1.25, v.w / 2, v.h / 2); };
+  root.querySelector('[data-z="fit"]').onclick = function() { fitContent(true); };
+
+  // ---------- overlay controls ----------
+  function renderOverlayList() {
+    var box = root.querySelector('.fp-ov-list');
+    var list = curOvList();
+    box.innerHTML = '';
+    list.forEach(function(ov) {
+      var item = document.createElement('div');
+      item.className = 'fp-ov-item' + (ov.id === selectedOverlayId ? ' sel' : '');
+      item.innerHTML =
+        '<span class="nm" title="' + esc(ov.filename || 'sheet') + '">' + esc(ov.filename || 'sheet') + '</span>'
+        + '<span class="pg">p' + ((ov.page_index || 0) + 1) + '</span>'
+        + '<span class="lk">' + (ov.locked ? '🔒' : '✎') + '</span>'
+        + '<button class="rm" title="Remove this sheet">✕</button>';
+      item.addEventListener('click', function(e) {
+        if (e.target.classList.contains('rm')) {
+          sendToKernel({ kind: 'fp_overlay_remove', level: currentLevel(), overlay_id: ov.id });
+          return;
+        }
+        selectedOverlayId = ov.id; syncOverlayCtl();
+      });
+      box.appendChild(item);
+    });
+  }
+  function syncOverlayCtl() {
+    var list = curOvList();
+    if (!list.some(function(o) { return o.id === selectedOverlayId; }))
+      selectedOverlayId = list.length ? list[0].id : null;
+    var lvLabel = root.querySelector('.fp-ov-level');
+    if (lvLabel) lvLabel.textContent = currentLevel() ? ('· ' + currentLevel()) : '';
+    var status = root.querySelector('.fp-ov-status');
+    if (status) {
+      if (list.length) { status.textContent = list.length + ' sheet' + (list.length > 1 ? 's' : '') + ' on this level.'; status.classList.add('loaded'); }
+      else { status.textContent = 'No overlay for this level.'; status.classList.remove('loaded'); }
+    }
+    // Only show the toolbar Overlay toggle when this level has a sheet to toggle.
+    var ovSwitch = root.querySelector('.fp-ov-switch');
+    if (ovSwitch) ovSwitch.style.display = list.length ? '' : 'none';
+    applyOverlayVisible();
+    renderOverlayList();
+    var align = root.querySelector('.fp-ov-align');
+    var ov = selectedOv();
+    if (!ov) { align.style.display = 'none'; return; }
+    align.style.display = '';
+    var editing = !ov.locked;
+    var lockBtn = root.querySelector('.fp-ov-lock');
+    lockBtn.textContent = editing ? '✎ Editing' : '🔒 Locked';
+    lockBtn.classList.toggle('editing', editing);
+    root.querySelector('.fp-ov-lockstate').textContent = editing ? 'click to lock' : 'click to edit';
+    root.querySelector('.fp-ov-edit').style.display = editing ? '' : 'none';
+    var sx = ov.scale_x || ov.scale || 1, sy = ov.scale_y || ov.scale || 1;
+    root.querySelector('.fp-ov-opacity').value = Math.round(ov.opacity * 100);
+    root.querySelector('.fp-ov-scalex').value = Math.round(sx * 100);
+    root.querySelector('.fp-ov-scaley').value = Math.round(sy * 100);
+    root.querySelector('.fp-ov-opval').textContent = Math.round(ov.opacity * 100) + '%';
+    root.querySelector('.fp-ov-wval').textContent = Math.round(sx * 100) + '%';
+    root.querySelector('.fp-ov-hval').textContent = Math.round(sy * 100) + '%';
+    root.querySelector('.fp-ov-pagenum').value = (ov.page_index || 0) + 1;
+    var ct = root.querySelector('.fp-ov-pagect');
+    if (ct) ct.textContent = ov.page_count ? ('of ' + ov.page_count) : '';
+  }
+  root.querySelector('.fp-ov-lock').addEventListener('click', function() {
+    var ov = selectedOv(); if (!ov) return;
+    ov.locked = !ov.locked; syncOverlayCtl(); persistOverlays();
+  });
+  root.querySelector('.fp-ov-opacity').addEventListener('input', function(e) {
+    var ov = selectedOv(); if (!ov) return; ov.opacity = e.target.value / 100;
+    root.querySelector('.fp-ov-opval').textContent = e.target.value + '%';
+    renderOverlays();
+  });
+  root.querySelector('.fp-ov-opacity').addEventListener('change', persistOverlays);
+  root.querySelector('.fp-ov-scalex').addEventListener('input', function(e) {
+    var ov = selectedOv(); if (!ov) return; ov.scale_x = e.target.value / 100;
+    root.querySelector('.fp-ov-wval').textContent = e.target.value + '%';
+    renderOverlays();
+  });
+  root.querySelector('.fp-ov-scalex').addEventListener('change', persistOverlays);
+  root.querySelector('.fp-ov-scaley').addEventListener('input', function(e) {
+    var ov = selectedOv(); if (!ov) return; ov.scale_y = e.target.value / 100;
+    root.querySelector('.fp-ov-hval').textContent = e.target.value + '%';
+    renderOverlays();
+  });
+  root.querySelector('.fp-ov-scaley').addEventListener('change', persistOverlays);
+  root.querySelectorAll('.fp-ov-rotate button').forEach(function(b) {
+    b.addEventListener('click', function() {
+      var ov = selectedOv(); if (!ov) return;
+      var deg = parseFloat(b.getAttribute('data-rot'));
+      ov.rotation = (deg === 0) ? 0 : (ov.rotation || 0) + deg;
+      renderOverlays(); persistOverlays();
+    });
+  });
+  root.querySelectorAll('.fp-ov-nudge button').forEach(function(b) {
+    b.addEventListener('click', function() {
+      var ov = selectedOv(); if (!ov) return;
+      var step = Math.max(W, H) * 0.01;
+      var n = b.getAttribute('data-n');
+      if (n === 'left') ov.offset_x -= step; if (n === 'right') ov.offset_x += step;
+      if (n === 'up') ov.offset_y -= step; if (n === 'down') ov.offset_y += step;
+      renderOverlays(); persistOverlays();
+    });
+  });
+  function setOverlayPage(page) {
+    var ov = selectedOv(); if (!ov) return;
+    page = Math.max(1, page | 0);
+    sendToKernel({ kind: 'fp_overlay_page', level: currentLevel(), overlay_id: ov.id, page: page });
+  }
+  root.querySelectorAll('.fp-ov-pagebar button').forEach(function(b) {
+    b.addEventListener('click', function() {
+      var ov = selectedOv(); if (!ov) return;
+      var cur = (ov.page_index || 0) + 1;
+      setOverlayPage(b.getAttribute('data-pg') === 'next' ? cur + 1 : cur - 1);
+    });
+  });
+  root.querySelector('.fp-ov-pagenum').addEventListener('change', function(e) {
+    setOverlayPage(parseInt(e.target.value, 10) || 1);
+  });
+  var fileInput = root.querySelector('.fp-ov-file');
+  root.querySelector('.fp-ov-add').addEventListener('click', function() {
+    if (!currentLevel()) return;
+    fileInput.click();
+  });
+  fileInput.addEventListener('change', function() {
+    var file = fileInput.files && fileInput.files[0];
+    if (!file) return;
+    if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name)) { fileInput.value = ''; return; }
+    var page = parseInt(root.querySelector('.fp-ov-page-in').value, 10) || 1;
+    var status = root.querySelector('.fp-ov-status');
+    if (status) status.textContent = 'Uploading ' + file.name + '…';
+    var reader = new FileReader();
+    reader.onload = function() {
+      sendToKernel({ kind: 'fp_overlay', level: currentLevel(), filename: file.name, page: page, data_b64: String(reader.result) });
+      fileInput.value = '';
+    };
+    reader.readAsDataURL(file);
+  });
+  function upsertOverlay(level, entry) {
+    if (!overlays[level]) overlays[level] = [];
+    var list = overlays[level], found = false;
+    for (var i = 0; i < list.length; i++) { if (list[i].id === entry.id) { list[i] = entry; found = true; break; } }
+    if (!found) list.push(entry);
+  }
+  model.on('msg:custom', function(msg) {
+    if (!msg) return;
+    if (msg.kind === 'overlay' || msg.kind === 'overlay_update') {
+      upsertOverlay(msg.level, {
+        id: msg.id, filename: msg.filename, uri: msg.uri,
+        page_index: msg.page_index, page_count: msg.page_count,
+        offset_x: msg.offset_x, offset_y: msg.offset_y,
+        scale_x: msg.scale_x, scale_y: msg.scale_y, rotation: msg.rotation,
+        opacity: msg.opacity, locked: !!msg.locked
+      });
+      if (msg.kind === 'overlay') selectedOverlayId = msg.id;
+      if (msg.level === currentLevel()) { renderOverlays(); syncOverlayCtl(); }
+    } else if (msg.kind === 'overlay_removed') {
+      if (overlays[msg.level]) overlays[msg.level] = overlays[msg.level].filter(function(o) { return o.id !== msg.overlay_id; });
+      if (msg.level === currentLevel()) { renderOverlays(); syncOverlayCtl(); }
+    } else if (msg.kind === 'overlay_error') {
+      var st = root.querySelector('.fp-ov-status'); if (st) st.textContent = msg.error || 'Overlay failed';
+    }
+  });
 
   // ---------- init ----------
   // Match the viewBox to the stage's real pixel aspect, then fit the first
   // level. requestAnimationFrame so the layout has settled and clientWidth is
   // accurate inside notebook output cells.
-  function init() {{
+  function init() {
     var w = stage.clientWidth || 900, h = stage.clientHeight || 580;
     svg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
     var first = root.querySelector('.fp-levels button');
-    setLevel(first ? first.getAttribute('data-lv') : '', {{ fit: false }});
+    setLevel(first ? first.getAttribute('data-lv') : '', { fit: false });
     recolor('type', '');
     fitContent(false);
-  }}
+  }
   if (stage.clientWidth) init();
   else requestAnimationFrame(init);
-}})();
+}
+export default { render };
 """
 
 
@@ -790,13 +1200,47 @@ class FloorPlan2D:
         model: FloorPlanModel,
         title: str = "Floor Plan",
         theme: str = "dark",
+        base_dir: "Path | str | None" = None,
     ):
         self.model = model
         self.title = title
         self.theme = theme if theme in THEMES else "dark"
+        self._base_dir = Path(base_dir) if base_dir is not None else None
+        # PDF overlays keyed by level, loaded from the shared ./overlay/ folder.
+        self._overlays = _load_overlays(self._base_dir)
+        self._widget: Any = None     # anywidget view, set by _make_floorplan_widget
+
+    def show(self) -> None:
+        """Display the interactive floor plan (anywidget when available)."""
+        try:
+            from IPython.display import display
+        except ImportError:
+            print(self._repr_html_())
+            return
+        if not self.model.spaces:
+            from IPython.display import HTML
+            display(HTML(self._repr_html_()))
+            return
+        widget = _make_floorplan_widget(self)
+        if widget is None:                       # anywidget missing → static view
+            from IPython.display import HTML
+            display(HTML(self._repr_html_()))
+            return
+        display(widget)
 
     def _repr_mimebundle_(self, include=None, exclude=None):
+        # Displaying the object directly renders the interactive widget so PDF
+        # overlay upload/edit work; falls back to static HTML without anywidget.
+        if self.model.spaces:
+            widget = _make_floorplan_widget(self)
+            if widget is not None:
+                return widget._repr_mimebundle_(include=include, exclude=exclude)
         return {"text/html": self._repr_html_()}
+
+    def _send_to_js(self, payload: dict) -> None:
+        """Push one message to the viewer JS over the anywidget comm."""
+        if self._widget is not None:
+            self._widget.send(payload)
 
     def _svg(self) -> tuple[str, dict]:
         m = self.model
@@ -852,7 +1296,7 @@ class FloorPlan2D:
             f'<svg class="fp-svg" viewBox="0 0 {w:.3f} {h:.3f}" '
             f'preserveAspectRatio="xMidYMid meet" '
             f'xmlns="http://www.w3.org/2000/svg">'
-            f'<g class="fp-vp">{level_gs}</g></svg>'
+            f'<g class="fp-vp">{level_gs}<g class="fp-ov-layer"></g></g></svg>'
         )
         return svg, info
 
@@ -886,40 +1330,179 @@ class FloorPlan2D:
         parts.append('<div class="fp-noresults">No spaces match.</div>')
         return "".join(parts)
 
-    def _repr_html_(self) -> str:
-        m = self.model
-        wid = "osm-fp-" + uuid.uuid4().hex
-        tokens = THEMES[self.theme]
-        css = _CSS.format(wid=wid, **tokens)
-        js = _JS.format(
-            wid=wid,
-            palette_json=json.dumps(_PALETTE),
-            none_color=tokens["none_color"],
+    # ---- PDF overlays ------------------------------------------------------ #
+
+    def _find_overlay(self, level: str, overlay_id: str) -> dict[str, Any] | None:
+        for entry in self._overlays.get(level, []):
+            if entry.get("id") == overlay_id:
+                return entry
+        return None
+
+    def _overlay_entry_payload(self, entry: dict[str, Any]) -> dict | None:
+        """Render one overlay entry to a data URI + transform, or None."""
+        if not entry.get("pdf_file"):
+            return None
+        result = _render_overlay_png_b64(
+            _overlay_dir(self._base_dir) / entry["pdf_file"],
+            int(entry.get("page_index", 0)),
+            float(entry.get("dpi", 150.0)),
         )
+        if result is None:
+            return None
+        uri, page_index, page_count = result
+        entry["page_index"] = page_index           # persist the clamped page
+        return {
+            "id": entry["id"],
+            "filename": entry.get("filename", ""),
+            "uri": uri,
+            "page_index": page_index,
+            "page_count": page_count,
+            "offset_x": float(entry.get("offset_x", 0.0)),
+            "offset_y": float(entry.get("offset_y", 0.0)),
+            "scale_x": float(entry.get("scale_x", entry.get("scale", 1.0))),
+            "scale_y": float(entry.get("scale_y", entry.get("scale", 1.0))),
+            "rotation": float(entry.get("rotation", 0.0)),
+            "opacity": float(entry.get("opacity", 0.55)),
+            "locked": bool(entry.get("locked", False)),
+        }
 
-        if not m.spaces:
-            return (
-                f'<div id="{wid}"><style>{css}</style>'
-                f'<div class="fp-empty">No spaces with floor geometry were '
-                f'found in this model.</div></div>'
-            )
+    def _overlay_js_payload(self, level: str) -> list[dict]:
+        out = []
+        for entry in self._overlays.get(level, []):
+            payload = self._overlay_entry_payload(entry)
+            if payload is not None:
+                out.append(payload)
+        return out
 
-        svg, info = self._svg()
-        payload = json.dumps(info, ensure_ascii=False).replace("</", "<\\/")
-        meta_payload = json.dumps(
-            {"additional_prop_names": m.additional_prop_names},
-            ensure_ascii=False,
-        ).replace("</", "<\\/")
+    def _apply_overlay_upload(self, msg: dict) -> None:
+        """Save a PDF uploaded from the GUI and append it to the level."""
+        level = msg.get("level") or (self.model.levels[0] if self.model.levels else "Level 1")
+        data_b64 = msg.get("data_b64") or ""
+        try:
+            raw = base64.b64decode(data_b64.split(",")[-1])
+        except Exception:
+            self._send_to_js({"kind": "overlay_error", "level": level,
+                              "error": "Could not decode the uploaded PDF."})
+            return
+        overlay_id = "ov" + uuid.uuid4().hex[:8]
+        dest_name = f"{_safe_file_name(level)}_{overlay_id}.pdf"
+        try:
+            (_overlay_dir(self._base_dir) / dest_name).write_bytes(raw)
+        except OSError as exc:
+            self._send_to_js({"kind": "overlay_error", "level": level,
+                              "error": f"Could not save PDF: {exc}"})
+            return
+        try:
+            page_index = max(0, int(msg.get("page", 1)) - 1)
+        except (TypeError, ValueError):
+            page_index = 0
+        entry = _normalize_overlay({
+            "id": overlay_id, "pdf_file": dest_name,
+            "filename": msg.get("filename", dest_name), "page_index": page_index,
+        })
+        self._overlays.setdefault(level, []).append(entry)
+        _save_overlays(self._overlays, self._base_dir)
+        payload = self._overlay_entry_payload(entry)
+        if payload is None:
+            self._send_to_js({"kind": "overlay_error", "level": level,
+                              "error": "Saved, but rendering needs PyMuPDF — `pip install PyMuPDF`."})
+            return
+        payload.update({"kind": "overlay", "level": level})
+        self._send_to_js(payload)
 
+    def _apply_overlay_page(self, msg: dict) -> None:
+        """Re-render an existing overlay at a different page (1-based from GUI)."""
+        level = msg.get("level")
+        entry = self._find_overlay(level, msg.get("overlay_id", ""))
+        if entry is None:
+            return
+        try:
+            entry["page_index"] = max(0, int(msg.get("page", 1)) - 1)
+        except (TypeError, ValueError):
+            entry["page_index"] = 0
+        payload = self._overlay_entry_payload(entry)
+        _save_overlays(self._overlays, self._base_dir)
+        if payload is None:
+            self._send_to_js({"kind": "overlay_error", "level": level,
+                              "error": "Could not render that page."})
+            return
+        payload.update({"kind": "overlay_update", "level": level})
+        self._send_to_js(payload)
+
+    def _apply_overlay_remove(self, msg: dict) -> None:
+        """Remove one overlay (by id) from a level — file + mapping."""
+        level = msg.get("level")
+        overlay_id = msg.get("overlay_id")
+        entries = self._overlays.get(level, [])
+        kept, removed = [], None
+        for entry in entries:
+            if entry.get("id") == overlay_id:
+                removed = entry
+            else:
+                kept.append(entry)
+        if removed is not None:
+            self._overlays[level] = kept
+            if not kept:
+                self._overlays.pop(level, None)
+            f = _overlay_dir(self._base_dir) / removed.get("pdf_file", "")
+            if removed.get("pdf_file") and f.exists():
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+            _save_overlays(self._overlays, self._base_dir)
+        self._send_to_js({"kind": "overlay_removed", "level": level, "overlay_id": overlay_id})
+
+    def _apply_overlay_save(self, msg: dict) -> None:
+        """Persist alignment / lock edits (offset, scale, opacity, locked)."""
+        overlays = msg.get("overlays")
+        if not isinstance(overlays, dict):
+            return
+        for level, entries in overlays.items():
+            for cfg in (entries or []):
+                target = self._find_overlay(level, cfg.get("id", ""))
+                if target is None:
+                    continue
+                for key in ("offset_x", "offset_y", "scale_x", "scale_y", "rotation", "opacity"):
+                    if key in cfg:
+                        target[key] = float(cfg[key])
+                if "locked" in cfg:
+                    target["locked"] = bool(cfg["locked"])
+        _save_overlays(self._overlays, self._base_dir)
+
+    # ---- payload / markup -------------------------------------------------- #
+
+    def _build_payload(self) -> dict:
+        """Everything the viewer JS needs, as one synced dict."""
+        m = self.model
+        _, info = self._svg()
+        minx, miny, maxx, maxy = _bounds(m.spaces)
+        overlays = {}
+        for level in m.levels:
+            rendered = self._overlay_js_payload(level)
+            if rendered:
+                overlays[level] = rendered
+        return {
+            "info": info,
+            "additional_prop_names": m.additional_prop_names,
+            "levels": list(m.levels),
+            "overlays": overlays,
+            "palette": _PALETTE,
+            "none_color": THEMES[self.theme]["none_color"],
+            "width": round((maxx - minx) or 1.0, 3),
+            "height": round((maxy - miny) or 1.0, 3),
+        }
+
+    def _inner_html(self) -> str:
+        """Toolbar + body markup (anywidget injects this into ``el``)."""
+        m = self.model
+        svg, _ = self._svg()
         level_btns = "".join(
             f'<button data-lv="{_esc(lv)}">{_esc(lv)}</button>' for lv in m.levels
         )
         prop_select_style = "" if m.additional_prop_names else ' style="display:none"'
         n = len(m.spaces)
-
         return f"""
-<div id="{wid}">
-  <style>{css}</style>
   <div class="fp-top">
     <span class="fp-title">{_esc(self.title)}<span class="fp-count">{n} space{'s' if n != 1 else ''}</span></span>
     <div class="fp-levels">{level_btns}</div>
@@ -936,6 +1519,7 @@ class FloorPlan2D:
       <select class="fp-prop-select"{prop_select_style}></select>
     </span>
     <label class="fp-switch"><input type="checkbox" class="fp-labels"> Labels</label>
+    <label class="fp-switch fp-ov-switch" style="display:none"><input type="checkbox" class="fp-ov-show" checked> Overlay</label>
     <span class="fp-zoom">
       <button data-z="out" title="Zoom out">−</button><button data-z="fit" title="Fit view">Fit</button><button data-z="in" title="Zoom in">+</button>
     </span>
@@ -957,16 +1541,128 @@ class FloorPlan2D:
         <div class="fp-sec-head"><span class="fp-legend-title">Space Types</span></div>
         <div class="fp-legend-body fp-scroll"></div>
       </div>
+      <div class="fp-ov-sec fp-collapsed">
+        <div class="fp-sec-head fp-ov-head"><span class="fp-ov-caret">▸</span> PDF Overlay <span class="fp-ov-level"></span></div>
+        <div class="fp-ov-body fp-scroll">
+          <div class="fp-ov-upload">
+            <label class="fp-ov-page-lbl" title="Page of the PDF to import">Pg
+              <input type="number" class="fp-ov-page-in" min="1" value="1"></label>
+            <button class="fp-ov-add" title="Add a PDF sheet to the current level">⬆ Add PDF</button>
+            <input type="file" class="fp-ov-file" accept="application/pdf,.pdf" style="display:none">
+          </div>
+          <div class="fp-ov-status">No overlay for this level.</div>
+          <div class="fp-ov-list"></div>
+          <div class="fp-ov-align" style="display:none">
+            <div class="fp-ov-editbar">
+              <button class="fp-ov-lock" title="Toggle editing for this overlay">🔒 Locked</button>
+              <span class="fp-ov-lockstate"></span>
+            </div>
+            <div class="fp-ov-edit" style="display:none">
+              <div class="fp-ov-pagebar">Page
+                <button data-pg="prev" title="Previous page">‹</button>
+                <input type="number" class="fp-ov-pagenum" min="1" value="1">
+                <button data-pg="next" title="Next page">›</button>
+                <span class="fp-ov-pagect"></span>
+              </div>
+              <label>Opacity <span class="fp-ov-opval"></span></label>
+              <input type="range" class="fp-ov-opacity" min="0" max="100" value="55">
+              <label>Width <span class="fp-ov-wval"></span></label>
+              <input type="range" class="fp-ov-scalex" min="10" max="400" value="100">
+              <label>Height <span class="fp-ov-hval"></span></label>
+              <input type="range" class="fp-ov-scaley" min="10" max="400" value="100">
+              <div class="fp-ov-rotate">Rotate
+                <button data-rot="-90" title="Rotate 90° counter-clockwise">↺ 90°</button>
+                <button data-rot="-15" title="Rotate 15° counter-clockwise">↺ 15°</button>
+                <button data-rot="-1" title="Rotate 1° counter-clockwise">↺ 1°</button>
+                <button data-rot="0" title="Reset rotation">0°</button>
+                <button data-rot="1" title="Rotate 1° clockwise">↻ 1°</button>
+                <button data-rot="15" title="Rotate 15° clockwise">↻ 15°</button>
+                <button data-rot="90" title="Rotate 90° clockwise">↻ 90°</button>
+              </div>
+              <div class="fp-ov-nudge">Nudge
+                <button data-n="left">←</button><button data-n="up">↑</button><button data-n="down">↓</button><button data-n="right">→</button>
+              </div>
+            </div>
+          </div>
+          <div class="fp-ov-hint">Drawings live in <code>overlay/</code> beside the notebook — shared with the lighting take-off. Align on a level, then Lock to prevent accidental moves.</div>
+        </div>
+      </div>
     </div>
   </div>
-  <script class="fp-data" type="application/json">{payload}</script>
-  <script class="fp-meta" type="application/json">{meta_payload}</script>
-  <script>{js}</script>
-</div>
 """
+
+    def _repr_html_(self) -> str:
+        """Static (non-interactive) fallback for frontends without anywidget."""
+        wid = "osm-fp-" + uuid.uuid4().hex
+        css = _CSS.format(wid=wid, **THEMES[self.theme])
+        if not self.model.spaces:
+            return (
+                f'<div id="{wid}"><style>{css}</style>'
+                f'<div class="fp-empty">No spaces with floor geometry were '
+                f'found in this model.</div></div>'
+            )
+        return (
+            f'<div id="{wid}"><style>{css}</style>'
+            f'<div class="fp-empty">Interactive floor plan needs anywidget — '
+            f'<code>pip install anywidget</code>, then re-run.</div></div>'
+        )
+
+
+# --------------------------------------------------------------------------- #
+# anywidget host
+# --------------------------------------------------------------------------- #
+
+
+def _make_floorplan_widget(view: "FloorPlan2D"):
+    """Build the anywidget view, or None if anywidget is missing."""
+    try:
+        import anywidget
+        import traitlets
+    except ImportError:
+        print(
+            "osmosis: install anywidget for the interactive floor plan — "
+            "`pip install anywidget` (then restart the kernel)."
+        )
+        return None
+
+    wid_id = "osm-fp-" + uuid.uuid4().hex
+
+    class _FloorPlanWidget(anywidget.AnyWidget):
+        _esm = _ESM
+        _css = _CSS.format(wid=wid_id, **THEMES[view.theme])
+        payload = traitlets.Dict().tag(sync=True)
+        inner_html = traitlets.Unicode().tag(sync=True)
+        wid = traitlets.Unicode().tag(sync=True)
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self._view = view
+            self.on_msg(self._on_msg)
+
+        def _on_msg(self, _widget, content, _buffers):
+            kind = content.get("kind")
+            if kind == "fp_overlay":
+                self._view._apply_overlay_upload(content)
+            elif kind == "fp_overlay_page":
+                self._view._apply_overlay_page(content)
+            elif kind == "fp_overlay_remove":
+                self._view._apply_overlay_remove(content)
+            elif kind == "fp_overlay_save":
+                self._view._apply_overlay_save(content)
+
+    widget = _FloorPlanWidget(
+        payload=view._build_payload(),
+        inner_html=view._inner_html(),
+        wid=wid_id,
+    )
+    view._widget = widget
+    return widget
 
 
 def render_floor_plan(
     model, title: str = "Floor Plan", theme: str = "dark",
+    base_dir: "Path | str | None" = None,
 ) -> FloorPlan2D:
-    return FloorPlan2D(extract_floor_plan(model), title=title, theme=theme)
+    return FloorPlan2D(
+        extract_floor_plan(model), title=title, theme=theme, base_dir=base_dir,
+    )

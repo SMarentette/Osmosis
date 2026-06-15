@@ -379,6 +379,12 @@ class Model(OsmObject):
         mouse, recolor via "Color by", and click a space (in the list or the
         plan) to highlight and inspect it.
 
+        A "PDF Overlay" panel (bottom-right) imports a scanned drawing per
+        level and lets you align it (opacity, scale, nudge, page) then Lock it.
+        Overlays are stored in an ``overlay/`` folder beside the notebook —
+        the same folder the lighting take-off uses, so alignment is shared.
+        Requires ``anywidget`` (and ``PyMuPDF`` to render the PDF).
+
         Args:
             theme: "dark" (default) or "light".
         """
@@ -386,12 +392,7 @@ class Model(OsmObject):
 
         title = (self.name or "Model") + " — Floor Plan"
         plan = render_floor_plan(self._os_obj, title=title, theme=theme)
-        try:
-            from IPython.display import HTML, display
-
-            display(HTML(plan._repr_html_()))
-        except ImportError:
-            print(plan._repr_html_())
+        plan.show()
 
     @property
     def zone_hvac_equipment_lists(self) -> list[OsmObject]:
