@@ -1198,19 +1198,46 @@ function render({ model, el }) {
     var p = toSvg(e);
     zoomAt(e.deltaY < 0 ? 1.15 : 1 / 1.15, p.x, p.y);
   }, { passive: false });
-  var drag = null;
+  var drag = null, ovDrag = null;
+  // True when a sheet is selected and unlocked — left-drag then moves the
+  // overlay (to align it to the plan) instead of panning, matching epout's
+  // lighting take-off.
+  function overlayEditable() {
+    var ov = selectedOv();
+    return (ov && !ov.locked) ? ov : null;
+  }
   svg.addEventListener('mousedown', function(e) {
+    var ov = (e.button === 0) ? overlayEditable() : null;
+    if (ov) {
+      ovDrag = { x: e.clientX, y: e.clientY, ox: ov.offset_x || 0, oy: ov.offset_y || 0 };
+      svg.classList.add('grabbing');
+      e.preventDefault();
+      return;                         // don't pan while dragging the overlay
+    }
     drag = { x: e.clientX, y: e.clientY, tx: tx, ty: ty };
     svg.classList.add('grabbing');
   });
   window.addEventListener('mousemove', function(e) {
-    if (!drag) return;
     var m = svg.getScreenCTM();
+    if (ovDrag) {
+      var ov = selectedOv();
+      if (!ov) { ovDrag = null; return; }
+      // Geometry lives inside the camera group (vp), so screen→building scale
+      // is the CTM scale times the camera zoom.
+      ov.offset_x = ovDrag.ox + (e.clientX - ovDrag.x) / (m.a * scale);
+      ov.offset_y = ovDrag.oy + (e.clientY - ovDrag.y) / (m.d * scale);
+      renderOverlays();
+      return;
+    }
+    if (!drag) return;
     tx = drag.tx + (e.clientX - drag.x) / m.a;
     ty = drag.ty + (e.clientY - drag.y) / m.d;
     apply();
   });
-  window.addEventListener('mouseup', function() { drag = null; svg.classList.remove('grabbing'); });
+  window.addEventListener('mouseup', function() {
+    if (ovDrag) { ovDrag = null; svg.classList.remove('grabbing'); persistOverlays(); return; }
+    drag = null; svg.classList.remove('grabbing');
+  });
   root.querySelector('[data-z="in"]').onclick = function() { var v = vbSize(); zoomAt(1.25, v.w / 2, v.h / 2); };
   root.querySelector('[data-z="out"]').onclick = function() { var v = vbSize(); zoomAt(1 / 1.25, v.w / 2, v.h / 2); };
   root.querySelector('[data-z="fit"]').onclick = function() { fitContent(true); };
@@ -1256,13 +1283,15 @@ function render({ model, el }) {
     renderOverlayList();
     var align = root.querySelector('.fp-ov-align');
     var ov = selectedOv();
-    if (!ov) { align.style.display = 'none'; return; }
+    if (!ov) { align.style.display = 'none'; svg.style.cursor = ''; return; }
     align.style.display = '';
     var editing = !ov.locked;
+    // Unlocked → drag the sheet to align it (cursor hints it's movable).
+    svg.style.cursor = editing ? 'move' : '';
     var lockBtn = root.querySelector('.fp-ov-lock');
     lockBtn.textContent = editing ? '✎ Editing' : '🔒 Locked';
     lockBtn.classList.toggle('editing', editing);
-    root.querySelector('.fp-ov-lockstate').textContent = editing ? 'click to lock' : 'click to edit';
+    root.querySelector('.fp-ov-lockstate').textContent = editing ? 'drag to move · click to lock' : 'click to edit';
     root.querySelector('.fp-ov-edit').style.display = editing ? '' : 'none';
     var sx = ov.scale_x || ov.scale || 1, sy = ov.scale_y || ov.scale || 1;
     root.querySelector('.fp-ov-opacity').value = Math.round(ov.opacity * 100);
@@ -1839,7 +1868,7 @@ class FloorPlan2D:
               </div>
             </div>
           </div>
-          <div class="fp-ov-hint">Drawings live in <code>overlay/</code> beside the notebook — shared with the lighting take-off. Align on a level, then Lock to prevent accidental moves.</div>
+          <div class="fp-ov-hint">While Editing, drag the sheet on the plan to position it (or use Nudge / scale / rotate). Drawings live in <code>overlay/</code> beside the notebook — shared with the lighting take-off. Lock to prevent accidental moves.</div>
         </div>
       </div>
     </div>
