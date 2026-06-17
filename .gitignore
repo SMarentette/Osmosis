@@ -90,3 +90,6 @@ Desktop.ini
 
 # Osmosis specific
 osmosis.egg-info/
+
+# Floor-plan / lighting take-off PDF overlay scratch (local, notebook-adjacent)
+overlay/
