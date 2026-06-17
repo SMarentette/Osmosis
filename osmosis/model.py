@@ -178,6 +178,9 @@ class Model(OsmObject):
     ) -> "SpaceType | list[SpaceType]":
         """Create one or more SpaceTypes from standard-scoped space templates.
 
+        Idempotent by name: a SpaceType that already exists by the target name
+        is reused, so re-running a load cell won't create "… 1"/"… 2" copies.
+
         Args:
             templates: A ``SpaceTemplate`` (e.g.
                 ``SpaceTemplateStandards.NECB_2020.DWELLING_UNIT``) or a list of
@@ -218,6 +221,9 @@ class Model(OsmObject):
     ):
         """Create DesignSpecificationOutdoorAir spec(s) from ASHRAE 62.1 rates.
 
+        Idempotent by name: an existing spec with the target name is reused, so
+        re-running a load cell won't create "… 1"/"… 2" duplicates.
+
         Args:
             templates: A ``VentilationTemplate`` (e.g.
                 ``VentilationStandard.ASHRAE_62_1_2019.OFFICES_OFFICE_SPACE``)
@@ -250,7 +256,8 @@ class Model(OsmObject):
 
         Each schedule is built (or reused by name) and assigned to the matching
         slot by its catalog category. Schedules without a slot (Fan, Thermostat,
-        Processes) are still created but left unassigned.
+        Processes) are still created but left unassigned. Idempotent by name: an
+        existing set with this name is returned unchanged (no duplicate).
         """
         from .standards.loader import create_schedule_set
 
@@ -683,16 +690,22 @@ class Model(OsmObject):
         """Render an interactive 2D/3D floor plan in a Jupyter notebook.
 
         Draws the building's spaces as a top-down plan (and an orbitable 3D
-        view), one level at a time. A searchable space list runs down the left
-        and a properties/legend panel down the right; pan/zoom with the mouse,
-        recolor via "Color by", and click spaces (in the list, plan, or 3D) to
-        multi-select and inspect them.
+        view), one level at a time. A searchable list runs down the left and a
+        properties/legend panel down the right; pan/zoom with the mouse, recolor
+        via "Color by" (Space Type, Outdoor Air, Thermal Zone, plants,
+        Construction Set, or any Additional Property), and click spaces (in the
+        list, plan, or 3D) to multi-select and inspect them. The left list
+        toggles between Spaces and Space Types — clicking a space type selects
+        all of its spaces at once.
 
-        With "Color by" set to Space Type, Construction Set, or an Additional
-        Property, the Properties panel offers an Assign control: multi-select
-        spaces, pick a target, and apply. Staged assignments surface an "Update
-        .osm" / "Revert" bar at the top — Update writes them to the live model
-        (and the source .osm, when known). Live assignment needs ipywidgets.
+        The Properties panel has an Assign section: select one or more spaces
+        (Ctrl-click, Shift-click, "Select filtered", or a Space Types row) and
+        pick from a dropdown to reassign every selected space at once — Space
+        Type or an Outdoor Air spec (DesignSpecificationOutdoorAir), plus any
+        ``property_dict`` properties. Setting "Color by" to Construction Set
+        adds a Construction Set dropdown there too. Changes are written straight
+        to the live model and the plan recolors. Live assignment needs
+        ``anywidget``.
 
         A "PDF Overlay" panel (bottom-right) imports a scanned drawing per
         level and lets you align it (opacity, scale, nudge, page) then Lock it.

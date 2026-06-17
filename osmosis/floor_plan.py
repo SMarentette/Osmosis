@@ -3,12 +3,13 @@
 ``Model.floor_plan()`` renders this: a top-down plan of the building's spaces,
 one selectable level at a time.
 
-Layout: a searchable space list down the left (grouped by level, selection
-synced both ways with the plan — clicking a row focuses the camera on that
-space; clicking a space scrolls its row into view), the plan in the middle
-with pan/zoom and an auto-fit camera, and a right panel holding the selected
-space's properties plus the color legend. A "Color By" selector switches
-coloring between Space Type, Thermal Zone, Heating Plant, Cooling Plant,
+Layout: a searchable list down the left (grouped by level, selection synced
+both ways with the plan — clicking a row focuses the camera on that space;
+clicking a space scrolls its row into view, and a Spaces/Space Types toggle
+lets you pick a whole space type at once), the plan in the middle with pan/zoom
+and an auto-fit camera, and a right panel holding the selected space's
+properties plus the color legend. A "Color By" selector switches coloring
+between Space Type, Outdoor Air, Thermal Zone, Heating Plant, Cooling Plant,
 Construction Set, and any Space Additional Property. Dark theme by default;
 pass ``theme="light"`` for the light variant. Self-contained inline
 HTML/SVG/JS — no dependencies.
@@ -212,6 +213,7 @@ class SpaceShape:
     heating_plant: str = ""
     cooling_plant: str = ""
     construction_set: str = ""
+    outdoor_air: str = ""
     additional_props: dict = field(default_factory=dict)
     # 3D world-space surfaces (walls/roof/floor + sub-surfaces) for the 3D view.
     surfaces_3d: list = field(default_factory=list, repr=False, compare=False)
@@ -226,6 +228,10 @@ class FloorPlanModel:
     spaces: list[SpaceShape]
     space_types: list[str]                # distinct, for the legend/colors
     additional_prop_names: list[str] = field(default_factory=list)
+    # All DesignSpecificationOutdoorAir names in the model — the assign targets.
+    outdoor_air_specs: list[str] = field(default_factory=list)
+    # All DefaultConstructionSet names in the model — the assign targets.
+    construction_sets: list[str] = field(default_factory=list)
 
 
 def _safe(fn, default=None):
@@ -357,6 +363,12 @@ def _space_construction_set_name(space) -> str:
     return (cs.nameString().strip() if cs is not None else "") or ""
 
 
+def _space_outdoor_air_name(space) -> str:
+    """Name of the space's directly-assigned DesignSpecificationOutdoorAir."""
+    dsoa = _opt(_safe(lambda: space.designSpecificationOutdoorAir()))
+    return (dsoa.nameString().strip() if dsoa is not None else "") or ""
+
+
 def _space_additional_props(space) -> dict[str, str]:
     ap = _safe(lambda: space.additionalProperties())
     if ap is None:
@@ -398,6 +410,7 @@ def extract_floor_plan(model) -> FloorPlanModel:
 
         heating, cooling = _zone_plants(zone_raw)
         cs_name = _space_construction_set_name(space)
+        oa_name = _space_outdoor_air_name(space)
         add_props = _space_additional_props(space)
 
         for pname in add_props:
@@ -415,10 +428,34 @@ def extract_floor_plan(model) -> FloorPlanModel:
             heating_plant=heating,
             cooling_plant=cooling,
             construction_set=cs_name,
+            outdoor_air=oa_name,
             additional_props=add_props,
             surfaces_3d=_space_surfaces_3d(space),
             raw=space,
         ))
+
+    # Every SpaceType in the model is an assignable target — including ones no
+    # space uses yet (e.g. just loaded via load_space_templates), so they show
+    # up in the assign dropdown even before anything is colored by them.
+    for st in _safe(lambda: list(model.getSpaceTypes()), []) or []:
+        name = _safe(lambda: st.nameString().strip(), "") or ""
+        if name and name not in type_order:
+            type_order.append(name)
+
+    # All DesignSpecificationOutdoorAir objects in the model are assignable
+    # targets, even ones no space currently uses.
+    oa_specs: list[str] = []
+    for dsoa in _safe(lambda: list(model.getDesignSpecificationOutdoorAirs()), []) or []:
+        name = _safe(lambda: dsoa.nameString().strip(), "") or ""
+        if name and name not in oa_specs:
+            oa_specs.append(name)
+
+    # Every DefaultConstructionSet in the model is an assignable target.
+    cs_names: list[str] = []
+    for cs in _safe(lambda: list(model.getDefaultConstructionSets()), []) or []:
+        name = _safe(lambda: cs.nameString().strip(), "") or ""
+        if name and name not in cs_names:
+            cs_names.append(name)
 
     levels = sorted(level_z, key=lambda name: (level_z[name], name))
     return FloorPlanModel(
@@ -426,6 +463,8 @@ def extract_floor_plan(model) -> FloorPlanModel:
         spaces=spaces,
         space_types=sorted(type_order),
         additional_prop_names=sorted(all_prop_names),
+        outdoor_air_specs=sorted(oa_specs),
+        construction_sets=sorted(cs_names),
     )
 
 
@@ -530,7 +569,30 @@ _CSS = """
   border-color: {border2}; }}
 #{wid} .fp-selcount {{ font-size: 11px; color: {faint}; margin-left: auto;
   white-space: nowrap; }}
+#{wid} .fp-listmode {{ display: flex; gap: 2px; background: {chip_bg};
+  border: 1px solid {border2}; border-radius: 9px; padding: 3px; margin-top: 8px; }}
+#{wid} .fp-listmode button {{ flex: 1; cursor: pointer; border: none; border-radius: 7px;
+  padding: 4px 8px; background: transparent; color: {muted}; font-weight: 600;
+  font-size: 12px; transition: all .12s; }}
+#{wid} .fp-listmode button:hover {{ color: {text}; }}
+#{wid} .fp-listmode button.active {{ background: {chip_active}; color: {accent};
+  box-shadow: 0 1px 3px {shadow}; }}
 #{wid} .fp-list {{ flex: 1 1 auto; overflow-y: auto; padding: 0 8px 8px; }}
+#{wid} .fp-typelist {{ flex: 1 1 auto; overflow-y: auto; padding: 8px; }}
+#{wid} .fp-trow {{ display: flex; align-items: center; gap: 9px; padding: 7px 8px;
+  border-radius: 8px; cursor: pointer; transition: background .1s; }}
+#{wid} .fp-trow:hover {{ background: {hover}; }}
+#{wid} .fp-trow.sel {{ background: {accent_soft};
+  box-shadow: inset 0 0 0 1px {accent_border}; }}
+#{wid} .fp-trow.hide {{ display: none; }}
+#{wid} .fp-trow .sw {{ width: 11px; height: 11px; border-radius: 3.5px; flex: none;
+  border: 1px solid {sp_stroke}; }}
+#{wid} .fp-trow .meta {{ min-width: 0; flex: 1 1 auto; display: flex;
+  flex-direction: column; }}
+#{wid} .fp-trow .nm {{ font-size: 12.5px; font-weight: 600; color: {text2};
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
+#{wid} .fp-trow.sel .nm {{ color: {accent_strong}; }}
+#{wid} .fp-trow .sub {{ font-size: 10.5px; color: {faint}; }}
 #{wid} .fp-lvl-head {{ position: sticky; top: 0; z-index: 2; background: {panel};
   font-size: 10.5px; font-weight: 700; letter-spacing: .08em;
   text-transform: uppercase; color: {faint}; padding: 10px 6px 4px;
@@ -730,6 +792,8 @@ function render({ model, el }) {
   var legendTitle = root.querySelector('.fp-legend-title');
   var legendBody = root.querySelector('.fp-legend-body');
   var listEl = root.querySelector('.fp-list');
+  var typeListEl = root.querySelector('.fp-typelist');
+  var listMode = 'space';   // 'space' (rows) or 'type' (one row per space type)
   var ovLayer = root.querySelector('.fp-ov-layer');
   var PALETTE = P.palette;
   var NONE_COLOR = P.none_color;
@@ -902,6 +966,101 @@ function render({ model, el }) {
     refreshInspect();
   }
 
+  // ---- Space Type assignment (every selected space) ----
+  // Reassign the OpenStudio Space Type. An empty value clears it. The local
+  // model is mirrored so a recolor/re-render reflects the change immediately.
+  function writeSpaceType(cid, value) {
+    sendToKernel({ kind: 'fp_set_space_type', cid: cid, value: value });
+    var info = data[cid];
+    if (info) info.type = value || '(Unassigned)';
+  }
+  function assignSpaceType(value) {
+    selected.forEach(function(cid) { writeSpaceType(cid, value); });
+    if (cbKey === 'type') recolor('type', '');
+    else applyColors();
+    buildTypeList();   // type membership/counts changed
+    refreshInspect();
+  }
+  function spaceTypeOptions(cur) {
+    var opts = '<option value="">— none —</option>';
+    (P.space_types || []).forEach(function(v) {
+      if (v === '(Unassigned)') return;   // the "no type" placeholder
+      opts += '<option value="' + esc(v) + '"'
+        + (v === cur ? ' selected' : '') + '>' + esc(v) + '</option>';
+    });
+    return opts;
+  }
+  function bindTypeSelect() {
+    inspect.querySelectorAll('.fp-type-edit').forEach(function(sel) {
+      sel.addEventListener('change', function() {
+        if (sel.value === '__mixed__') return;
+        assignSpaceType(sel.value);
+      });
+    });
+  }
+
+  // ---- Outdoor Air (DesignSpecificationOutdoorAir) assignment ----
+  // Reassign the OutdoorAir spec on every selected space. Empty clears it.
+  function writeOutdoorAir(cid, value) {
+    sendToKernel({ kind: 'fp_set_outdoor_air', cid: cid, value: value });
+    var info = data[cid];
+    if (info) info.outdoor_air = value || '';
+  }
+  function assignOutdoorAir(value) {
+    selected.forEach(function(cid) { writeOutdoorAir(cid, value); });
+    if (cbKey === 'outdoor_air') recolor('outdoor_air', '');
+    else applyColors();
+    refreshInspect();
+  }
+  function outdoorAirOptions(cur) {
+    var opts = '<option value="">— none —</option>';
+    (P.outdoor_air_specs || []).forEach(function(v) {
+      opts += '<option value="' + esc(v) + '"'
+        + (v === cur ? ' selected' : '') + '>' + esc(v) + '</option>';
+    });
+    return opts;
+  }
+  function bindOaSelect() {
+    inspect.querySelectorAll('.fp-oa-edit').forEach(function(sel) {
+      sel.addEventListener('change', function() {
+        if (sel.value === '__mixed__') return;
+        assignOutdoorAir(sel.value);
+      });
+    });
+  }
+  var hasOaTargets = (P.outdoor_air_specs || []).length > 0;
+
+  // ---- Construction Set assignment ----
+  // Only surfaced in the Assign panel while "Color by" is Construction Set.
+  function writeConstructionSet(cid, value) {
+    sendToKernel({ kind: 'fp_set_construction_set', cid: cid, value: value });
+    var info = data[cid];
+    if (info) info.construction_set = value || '';
+  }
+  function assignConstructionSet(value) {
+    selected.forEach(function(cid) { writeConstructionSet(cid, value); });
+    if (cbKey === 'construction_set') recolor('construction_set', '');
+    else applyColors();
+    refreshInspect();
+  }
+  function constructionSetOptions(cur) {
+    var opts = '<option value="">— none —</option>';
+    (P.construction_sets || []).forEach(function(v) {
+      opts += '<option value="' + esc(v) + '"'
+        + (v === cur ? ' selected' : '') + '>' + esc(v) + '</option>';
+    });
+    return opts;
+  }
+  function bindCsSelect() {
+    inspect.querySelectorAll('.fp-cs-edit').forEach(function(sel) {
+      sel.addEventListener('change', function() {
+        if (sel.value === '__mixed__') return;
+        assignConstructionSet(sel.value);
+      });
+    });
+  }
+  var hasCsTargets = (P.construction_sets || []).length > 0;
+
   function optionsFor(name, cur) {
     var opts = '<option value="">— none —</option>';
     editableProps[name].forEach(function(v) {
@@ -948,23 +1107,40 @@ function render({ model, el }) {
     if (info.heating_plant) h += kv('Heating Plant', info.heating_plant);
     if (info.cooling_plant) h += kv('Cooling Plant', info.cooling_plant);
     if (info.construction_set) h += kv('Construction Set', info.construction_set);
+    if (info.outdoor_air) h += kv('Outdoor Air', info.outdoor_air);
     var ap = info.additional_props || {};
     var editKeys = Object.keys(editableProps);
     var editSet = {};
     editKeys.forEach(function(k) { editSet[k] = true; });
     // Read-only additional properties first; editable ones are dropdowns below.
     Object.keys(ap).sort().forEach(function(k) { if (!editSet[k]) h += kv(k, ap[k]); });
-    if (editKeys.length) {
-      h += '<div class="fp-edit-head">Assign</div>';
-      editKeys.sort().forEach(function(name) {
-        var cur = (ap[name] != null) ? String(ap[name]) : '';
-        h += '<div class="fp-kv fp-kv-edit"><span class="k">' + esc(name)
-          + '</span><select class="fp-prop-edit" data-name="' + esc(name)
-          + '">' + optionsFor(name, cur) + '</select></div>';
-      });
+    // Assign section: Space Type (always) plus any editable additional props.
+    h += '<div class="fp-edit-head">Assign</div>';
+    var curType = (info.type && info.type !== '(Unassigned)') ? info.type : '';
+    h += '<div class="fp-kv fp-kv-edit"><span class="k">Space Type</span>'
+      + '<select class="fp-type-edit">' + spaceTypeOptions(curType) + '</select></div>';
+    if (hasOaTargets) {
+      h += '<div class="fp-kv fp-kv-edit"><span class="k">Outdoor Air</span>'
+        + '<select class="fp-oa-edit">' + outdoorAirOptions(info.outdoor_air || '')
+        + '</select></div>';
     }
+    // Construction Set is only assignable while coloring by it.
+    if (hasCsTargets && cbKey === 'construction_set') {
+      h += '<div class="fp-kv fp-kv-edit"><span class="k">Construction Set</span>'
+        + '<select class="fp-cs-edit">'
+        + constructionSetOptions(info.construction_set || '') + '</select></div>';
+    }
+    editKeys.sort().forEach(function(name) {
+      var cur = (ap[name] != null) ? String(ap[name]) : '';
+      h += '<div class="fp-kv fp-kv-edit"><span class="k">' + esc(name)
+        + '</span><select class="fp-prop-edit" data-name="' + esc(name)
+        + '">' + optionsFor(name, cur) + '</select></div>';
+    });
     inspect.innerHTML = h;
     bindEditSelects();
+    bindTypeSelect();
+    bindOaSelect();
+    bindCsSelect();
   }
 
   function showBulkInspect() {
@@ -975,8 +1151,55 @@ function render({ model, el }) {
       + kv('Total Floor Area', totalArea.toFixed(1) + ' m² · '
           + (totalArea * 10.7639).toFixed(0) + ' ft²');
     var editKeys = Object.keys(editableProps);
+    h += '<div class="fp-edit-head">Bulk assign</div>';
+    // Space Type: shared value if every selected space agrees, else "mixed".
+    var seenType = {};
+    cids.forEach(function(c) {
+      var i = data[c];
+      var t = (i && i.type && i.type !== '(Unassigned)') ? i.type : '';
+      seenType[t] = true;
+    });
+    var tvals = Object.keys(seenType);
+    var tcur = tvals.length === 1 ? tvals[0] : '__mixed__';
+    var topts = (tcur === '__mixed__')
+      ? '<option value="__mixed__" selected>— mixed —</option>'
+        + spaceTypeOptions('__mixed__')
+      : spaceTypeOptions(tcur);
+    h += '<div class="fp-kv fp-kv-edit"><span class="k">Space Type</span>'
+      + '<select class="fp-type-edit">' + topts + '</select></div>';
+    if (hasOaTargets) {
+      // Outdoor Air: shared value if every selected space agrees, else "mixed".
+      var seenOa = {};
+      cids.forEach(function(c) {
+        var i = data[c];
+        seenOa[(i && i.outdoor_air) ? i.outdoor_air : ''] = true;
+      });
+      var ovals = Object.keys(seenOa);
+      var ocur = ovals.length === 1 ? ovals[0] : '__mixed__';
+      var oopts = (ocur === '__mixed__')
+        ? '<option value="__mixed__" selected>— mixed —</option>'
+          + outdoorAirOptions('__mixed__')
+        : outdoorAirOptions(ocur);
+      h += '<div class="fp-kv fp-kv-edit"><span class="k">Outdoor Air</span>'
+        + '<select class="fp-oa-edit">' + oopts + '</select></div>';
+    }
+    // Construction Set is only assignable while coloring by it.
+    if (hasCsTargets && cbKey === 'construction_set') {
+      var seenCs = {};
+      cids.forEach(function(c) {
+        var i = data[c];
+        seenCs[(i && i.construction_set) ? i.construction_set : ''] = true;
+      });
+      var cvals = Object.keys(seenCs);
+      var ccur = cvals.length === 1 ? cvals[0] : '__mixed__';
+      var copts = (ccur === '__mixed__')
+        ? '<option value="__mixed__" selected>— mixed —</option>'
+          + constructionSetOptions('__mixed__')
+        : constructionSetOptions(ccur);
+      h += '<div class="fp-kv fp-kv-edit"><span class="k">Construction Set</span>'
+        + '<select class="fp-cs-edit">' + copts + '</select></div>';
+    }
     if (editKeys.length) {
-      h += '<div class="fp-edit-head">Bulk assign</div>';
       editKeys.sort().forEach(function(name) {
         // Show the shared value if every selected space agrees, else “mixed”.
         var seen = {};
@@ -1006,6 +1229,9 @@ function render({ model, el }) {
     h += '</div>';
     inspect.innerHTML = h;
     bindEditSelects();
+    bindTypeSelect();
+    bindOaSelect();
+    bindCsSelect();
   }
 
   // ---------- selection (two-way) ----------
@@ -1023,6 +1249,14 @@ function render({ model, el }) {
       var row = listEl.querySelector('.fp-row[data-cid="' + cid + '"]');
       if (row) row.classList.add('sel');
     });
+    // A type row reads as selected only when every one of its spaces is.
+    if (typeListEl) {
+      typeListEl.querySelectorAll('.fp-trow').forEach(function(row) {
+        var cids = cidsOfType(row.getAttribute('data-type'));
+        var all = cids.length > 0 && cids.every(function(c) { return selected.has(c); });
+        row.classList.toggle('sel', all);
+      });
+    }
     var count = root.querySelector('.fp-selcount');
     if (count) count.textContent = selected.size ? (selected.size + ' selected') : '';
     update3d();   // keep the 3D view's highlighted spaces in sync
@@ -1040,13 +1274,21 @@ function render({ model, el }) {
     focusBox(bx, by, bX - bx, bY - by, 0.30, true);
   }
 
-  // Select every space whose list row is currently visible (i.e. matches the
-  // search filter) — the bulk path for "assign all of these at once".
+  // Select everything currently listed (matching the search filter) — the bulk
+  // path for "assign all of these at once". In Space Types mode each visible
+  // type row contributes all of its spaces.
   function selectAllFiltered() {
     selected.clear();
-    listEl.querySelectorAll('.fp-row').forEach(function(row) {
-      if (!row.classList.contains('hide')) selected.add(row.getAttribute('data-cid'));
-    });
+    if (listMode === 'type' && typeListEl) {
+      typeListEl.querySelectorAll('.fp-trow').forEach(function(row) {
+        if (!row.classList.contains('hide'))
+          cidsOfType(row.getAttribute('data-type')).forEach(function(c) { selected.add(c); });
+      });
+    } else {
+      listEl.querySelectorAll('.fp-row').forEach(function(row) {
+        if (!row.classList.contains('hide')) selected.add(row.getAttribute('data-cid'));
+      });
+    }
     primaryCid = null;
     paintSel();
     refreshInspect();
@@ -1100,6 +1342,79 @@ function render({ model, el }) {
     h.addEventListener('click', function() { setLevel(h.getAttribute('data-lv')); });
   });
 
+  // ---------- Space Types list mode ----------
+  // The left list can switch from individual spaces to one row per space type;
+  // clicking a type row selects all of its spaces (across every level). Built
+  // from the live `data`, so it reflects any Space Type reassignments.
+  function cidsOfType(t) {
+    var out = [];
+    Object.keys(data).forEach(function(cid) {
+      if ((data[cid].type || '(Unassigned)') === t) out.push(cid);
+    });
+    return out;
+  }
+  function selectSpacesOfType(t, opts) {
+    opts = opts || {};
+    if (!opts.additive) selected.clear();
+    cidsOfType(t).forEach(function(cid) { selected.add(cid); });
+    primaryCid = null;
+    paintSel();
+    refreshInspect();
+  }
+  function applyTypeFilter() {
+    if (!typeListEl) return;
+    var q = (root.querySelector('.fp-search').value || '').trim().toLowerCase();
+    typeListEl.querySelectorAll('.fp-trow').forEach(function(row) {
+      var t = row.getAttribute('data-type').toLowerCase();
+      row.classList.toggle('hide', !!q && t.indexOf(q) < 0);
+    });
+  }
+  function buildTypeList() {
+    if (!typeListEl) return;
+    var counts = {};
+    Object.keys(data).forEach(function(cid) {
+      var t = data[cid].type || '(Unassigned)';
+      counts[t] = (counts[t] || 0) + 1;
+    });
+    var cm = buildColorMap('type', '');
+    var types = Object.keys(counts).sort(function(a, b) {
+      if (a === '(Unassigned)') return 1;
+      if (b === '(Unassigned)') return -1;
+      return a.localeCompare(b, undefined, { numeric: true });
+    });
+    var body = '';
+    types.forEach(function(t) {
+      var n = counts[t];
+      body += '<div class="fp-trow" data-type="' + esc(t) + '">'
+        + '<span class="sw" style="background:' + (cm[t] || NONE_COLOR) + '"></span>'
+        + '<span class="meta"><span class="nm" title="' + esc(t) + '">' + esc(t)
+        + '</span><span class="sub">' + n + ' space' + (n !== 1 ? 's' : '')
+        + '</span></span></div>';
+    });
+    typeListEl.innerHTML = body
+      || '<div class="fp-noresults" style="display:block">No space types.</div>';
+    typeListEl.querySelectorAll('.fp-trow').forEach(function(row) {
+      row.addEventListener('click', function(e) {
+        selectSpacesOfType(row.getAttribute('data-type'),
+          { additive: e.ctrlKey || e.metaKey || e.shiftKey });
+      });
+    });
+    applyTypeFilter();
+    paintSel();
+  }
+  root.querySelectorAll('.fp-lm-btn').forEach(function(b) {
+    b.addEventListener('click', function() {
+      listMode = b.getAttribute('data-lm');
+      root.querySelectorAll('.fp-lm-btn').forEach(function(x) {
+        x.classList.toggle('active', x === b);
+      });
+      listEl.style.display = (listMode === 'space') ? '' : 'none';
+      if (typeListEl) typeListEl.style.display = (listMode === 'type') ? '' : 'none';
+      if (listMode === 'type') buildTypeList();
+      syncSelAllLabel();
+    });
+  });
+
   // ---------- color by ----------
   function getVal(info, key, prop) {
     if (key === 'type') return info.type || '(None)';
@@ -1107,6 +1422,7 @@ function render({ model, el }) {
     if (key === 'heating_plant') return info.heating_plant || '(None)';
     if (key === 'cooling_plant') return info.cooling_plant || '(None)';
     if (key === 'construction_set') return info.construction_set || '(None)';
+    if (key === 'outdoor_air') return info.outdoor_air || '(None)';
     if (key === 'additional_props') {
       var ap = info.additional_props || {};
       return ap[prop] || '(None)';
@@ -1147,6 +1463,7 @@ function render({ model, el }) {
     if (key === 'heating_plant') return 'Heating Plants';
     if (key === 'cooling_plant') return 'Cooling Plants';
     if (key === 'construction_set') return 'Construction Sets';
+    if (key === 'outdoor_air') return 'Outdoor Air';
     if (key === 'additional_props') return prop || 'Property';
     return 'Legend';
   }
@@ -1187,9 +1504,11 @@ function render({ model, el }) {
     var isProp = key === 'additional_props';
     propSelect.style.display = isProp ? '' : 'none';
     recolor(key, isProp ? propSelect.value : '');
+    refreshInspect();   // show/hide the Construction Set assign dropdown
   });
   propSelect.addEventListener('change', function() {
     recolor('additional_props', propSelect.value);
+    refreshInspect();
   });
 
   // ---------- search ----------
@@ -1198,9 +1517,10 @@ function render({ model, el }) {
   var selAllBtn = root.querySelector('.fp-selall');
   function filteredCount() {
     var n = 0;
-    listEl.querySelectorAll('.fp-row').forEach(function(row) {
-      if (!row.classList.contains('hide')) n++;
-    });
+    var sel = (listMode === 'type' && typeListEl)
+      ? typeListEl.querySelectorAll('.fp-trow')
+      : listEl.querySelectorAll('.fp-row');
+    sel.forEach(function(row) { if (!row.classList.contains('hide')) n++; });
     return n;
   }
   function syncSelAllLabel() {
@@ -1228,14 +1548,26 @@ function render({ model, el }) {
       var hay = (info.name + ' ' + (info.type || '') + ' ' + (info.zone || '')).toLowerCase();
       el.classList.toggle('dim', !!q && hay.indexOf(q) < 0);
     });
+    applyTypeFilter();   // keep the Space Types list filtered too
     syncSelAllLabel();
   });
 
   // ---------- bulk select buttons ----------
+  function clearSelection() {
+    selected.clear(); primaryCid = null; paintSel(); refreshInspect();
+  }
   if (selAllBtn) selAllBtn.addEventListener('click', selectAllFiltered);
   var selClearBtn = root.querySelector('.fp-selclear');
-  if (selClearBtn) selClearBtn.addEventListener('click', function() {
-    selected.clear(); primaryCid = null; paintSel(); refreshInspect();
+  if (selClearBtn) selClearBtn.addEventListener('click', clearSelection);
+  // Esc clears the current selection. Ignored while typing in a field (there
+  // Esc just blurs/clears the input) and when nothing is selected, so it never
+  // swallows Esc from another widget.
+  window.addEventListener('keydown', function(e) {
+    if (e.key !== 'Escape' || !selected.size) return;
+    var t = e.target, tag = t && t.tagName;
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+    clearSelection();
+    e.preventDefault();
   });
   syncSelAllLabel();
 
@@ -1811,6 +2143,7 @@ class FloorPlan2D:
                 "heating_plant": sp.heating_plant,
                 "cooling_plant": sp.cooling_plant,
                 "construction_set": sp.construction_set,
+                "outdoor_air": sp.outdoor_air,
                 "additional_props": sp.additional_props,
             }
             parts: list[str] = []
@@ -2045,6 +2378,102 @@ class FloorPlan2D:
                     sp.additional_props[name] = str(value)
                 break
 
+    def _apply_set_space_type(self, msg: dict) -> None:
+        """Reassign a space's OpenStudio SpaceType from the GUI.
+
+        ``value`` is an existing SpaceType name; an empty value clears the
+        assignment. The in-memory model is kept in sync so a later re-render
+        (and the legend, when coloring by Space Type) shows the change.
+        """
+        cid = msg.get("cid")
+        value = msg.get("value", "")
+        if not cid:
+            return
+        raw = self._raw_by_cid.get(cid)
+        if raw is None:
+            return
+        try:
+            if value == "":
+                raw.resetSpaceType()
+            else:
+                st_opt = raw.model().getSpaceTypeByName(str(value))
+                if not st_opt.is_initialized():
+                    return
+                raw.setSpaceType(st_opt.get())
+        except Exception:
+            return
+        new_type = str(value) if value else "(Unassigned)"
+        for sp in self.model.spaces:
+            if sp.cid == cid:
+                sp.space_type = new_type
+                break
+        if new_type not in self.model.space_types:
+            self.model.space_types.append(new_type)
+            self.model.space_types.sort()
+
+    def _apply_set_outdoor_air(self, msg: dict) -> None:
+        """Reassign a space's DesignSpecificationOutdoorAir from the GUI.
+
+        ``value`` is an existing DesignSpecificationOutdoorAir name; an empty
+        value clears the assignment. The in-memory model is mirrored so a later
+        re-render (and the legend, when coloring by Outdoor Air) stays current.
+        """
+        cid = msg.get("cid")
+        value = msg.get("value", "")
+        if not cid:
+            return
+        raw = self._raw_by_cid.get(cid)
+        if raw is None:
+            return
+        try:
+            if value == "":
+                raw.resetDesignSpecificationOutdoorAir()
+            else:
+                dsoa_opt = raw.model().getDesignSpecificationOutdoorAirByName(
+                    str(value)
+                )
+                if not dsoa_opt.is_initialized():
+                    return
+                raw.setDesignSpecificationOutdoorAir(dsoa_opt.get())
+        except Exception:
+            return
+        new_oa = str(value) if value else ""
+        for sp in self.model.spaces:
+            if sp.cid == cid:
+                sp.outdoor_air = new_oa
+                break
+
+    def _apply_set_construction_set(self, msg: dict) -> None:
+        """Reassign a space's DefaultConstructionSet from the GUI.
+
+        ``value`` is an existing DefaultConstructionSet name; an empty value
+        clears the assignment. The in-memory model is mirrored so a later
+        re-render (and the legend, when coloring by Construction Set) stays
+        current.
+        """
+        cid = msg.get("cid")
+        value = msg.get("value", "")
+        if not cid:
+            return
+        raw = self._raw_by_cid.get(cid)
+        if raw is None:
+            return
+        try:
+            if value == "":
+                raw.resetDefaultConstructionSet()
+            else:
+                cs_opt = raw.model().getDefaultConstructionSetByName(str(value))
+                if not cs_opt.is_initialized():
+                    return
+                raw.setDefaultConstructionSet(cs_opt.get())
+        except Exception:
+            return
+        new_cs = str(value) if value else ""
+        for sp in self.model.spaces:
+            if sp.cid == cid:
+                sp.construction_set = new_cs
+                break
+
     # ---- payload / markup -------------------------------------------------- #
 
     def _build_3d_payload(self) -> dict:
@@ -2098,6 +2527,9 @@ class FloorPlan2D:
             "info": info,
             "additional_prop_names": m.additional_prop_names,
             "editable_props": self._editable_props,
+            "space_types": m.space_types,
+            "outdoor_air_specs": m.outdoor_air_specs,
+            "construction_sets": m.construction_sets,
             "levels": list(m.levels),
             "overlays": overlays,
             "threed": self._build_3d_payload(),
@@ -2128,6 +2560,7 @@ class FloorPlan2D:
     <span class="fp-ctl">Color by
       <select class="fp-cb-select">
         <option value="type">Space Type</option>
+        <option value="outdoor_air">Outdoor Air</option>
         <option value="heating_plant">Heating Plant</option>
         <option value="cooling_plant">Cooling Plant</option>
         <option value="construction_set">Construction Set</option>
@@ -2145,14 +2578,19 @@ class FloorPlan2D:
   <div class="fp-body">
     <div class="fp-side">
       <div class="fp-search-wrap">
-        <input class="fp-search" type="search" placeholder="Search spaces…">
+        <input class="fp-search" type="search" placeholder="Search…">
+        <div class="fp-listmode">
+          <button class="fp-lm-btn active" data-lm="space" title="List individual spaces">Spaces</button>
+          <button class="fp-lm-btn" data-lm="type" title="List space types — click one to select all its spaces">Space Types</button>
+        </div>
         <div class="fp-bulkbar">
-          <button class="fp-selall" title="Select every space currently listed (also: Shift-click a space)">Select filtered</button>
+          <button class="fp-selall" title="Select everything currently listed (also: Shift-click a space)">Select filtered</button>
           <button class="fp-selclear" title="Clear the current selection">Clear</button>
           <span class="fp-selcount"></span>
         </div>
       </div>
       <div class="fp-list fp-scroll">{self._space_list()}</div>
+      <div class="fp-typelist fp-scroll" style="display:none"></div>
     </div>
     <div class="fp-stage">
       <div class="fp-2d-pane">{svg}</div>
@@ -2295,6 +2733,12 @@ def _make_floorplan_widget(view: "FloorPlan2D"):
                 self._view._apply_overlay_save(content)
             elif kind == "fp_set_prop":
                 self._view._apply_set_prop(content)
+            elif kind == "fp_set_space_type":
+                self._view._apply_set_space_type(content)
+            elif kind == "fp_set_outdoor_air":
+                self._view._apply_set_outdoor_air(content)
+            elif kind == "fp_set_construction_set":
+                self._view._apply_set_construction_set(content)
 
     widget = _FloorPlanWidget(
         payload=view._build_payload(),

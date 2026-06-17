@@ -68,6 +68,10 @@ def load_space_templates(
     them, GasEquipment and service-hot-water) loads from each template's power
     densities and attaches them to a new SpaceType.
 
+    Idempotent by name: if a SpaceType with the target name already exists it is
+    reused (and its schedule set updated when one is given) rather than creating
+    a duplicate — so re-running a load cell won't pile up "… 1", "… 2" copies.
+
     Args:
         model: Target Osmosis model.
         templates: A :class:`~osmosis.standards.templates.SpaceTemplate`
@@ -119,7 +123,23 @@ def _build_space_type(
         )
     rec = template.record
     raw_model = model.raw
-    st = model.add_space_type(name=name or rec.name)
+    target_name = name or rec.name
+
+    # Idempotent: re-running the load cell should not pile up duplicate
+    # SpaceTypes (OpenStudio would otherwise append " 1", " 2", …). If one
+    # already exists by this name, reuse it instead of building a second.
+    existing = raw_model.getSpaceTypeByName(target_name)
+    if existing.is_initialized():
+        from ..registry import wrap
+
+        raw_st = existing.get()
+        if schedule_set is not None:
+            from ..base import OsmObject
+
+            raw_st.setDefaultScheduleSet(OsmObject.unwrap(schedule_set))
+        return wrap(raw_st)
+
+    st = model.add_space_type(name=target_name)
     raw_st = st.raw
 
     if schedule_set is not None:
@@ -207,6 +227,9 @@ def load_ventilation_templates(
     (the 62.1 breathing-zone combination). Assign the result to a Space or
     SpaceType via ``space.outdoor_air_definition = spec``.
 
+    Idempotent by name: an existing spec with the target name is reused rather
+    than duplicated, so re-running a load cell won't create "… 1", "… 2" copies.
+
     Args:
         model: Target model.
         templates: A :class:`~osmosis.standards.templates.VentilationTemplate`
@@ -250,9 +273,18 @@ def _build_ventilation_spec(
             f"got {type(template).__name__}."
         )
     rec = template.record
+    target_name = name or f"{rec.name} Ventilation"
+
+    from ..registry import wrap
+
+    # Idempotent: reuse an existing spec by this name rather than letting
+    # OpenStudio create a duplicate with a trailing number on a re-run.
+    existing = model.raw.getDesignSpecificationOutdoorAirByName(target_name)
+    if existing.is_initialized():
+        return wrap(existing.get())
 
     spec = openstudio.model.DesignSpecificationOutdoorAir(model.raw)
-    spec.setName(name or f"{rec.name} Ventilation")
+    spec.setName(target_name)
     spec.setOutdoorAirMethod("Sum")
 
     if rec.rate_per_person_cfm:
@@ -269,8 +301,6 @@ def _build_ventilation_spec(
             spec.setOutdoorAirFlowperFloorArea(
                 rec.rate_per_area * Convert.CFM_FT2_TO_M3_S_M2
             )
-
-    from ..registry import wrap
 
     return wrap(spec)
 
@@ -393,6 +423,9 @@ def create_schedule_set(
     DefaultScheduleSet slot based on its catalog category (Occupancy, Lighting,
     Equipment, Activity, Service Water Heating).
 
+    Idempotent by name: if a DefaultScheduleSet with this name already exists it
+    is returned unchanged, so re-running the cell won't create a duplicate set.
+
     **Override by order:** when two schedules map to the same slot, the *last*
     one wins (the earlier one is dropped, not built).  So a base group can be
     customised inline::
@@ -414,6 +447,14 @@ def create_schedule_set(
     Returns:
         The created :class:`~osmosis.DefaultScheduleSet`.
     """
+    from ..registry import wrap
+
+    # Idempotent: reuse an existing DefaultScheduleSet by name so re-running the
+    # cell that builds it doesn't create "NECB A 1", "NECB A 2", … duplicates.
+    existing = model.raw.getDefaultScheduleSetByName(name)
+    if existing.is_initialized():
+        return wrap(existing.get())
+
     categories = {
         (rec.source, rec.name): rec.category for rec in _db.schedule_records()
     }
@@ -440,7 +481,5 @@ def create_schedule_set(
         ruleset = _build_schedule_ruleset(model, source, sched_name)
         if slot is not None:
             getattr(schedule_set, slot)(ruleset.raw)
-
-    from ..registry import wrap
 
     return wrap(schedule_set)
