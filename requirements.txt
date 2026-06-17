@@ -1,5 +1,12 @@
 openstudio
 pytest
-git c
 panel
 watchfiles
+pandas
+openpyxl
+PyMuPDF
+anywidget
+traitlets
+ipywidgets
+ipython
+matplotlib
