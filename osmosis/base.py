@@ -409,6 +409,12 @@ class OsmObject:
 
         module_name = getattr(type(result), "__module__", "")
         if module_name.startswith("openstudio."):
+            # Some SDK accessors return a SWIG container (e.g.
+            # WaterUseEquipmentVector) rather than a Python tuple. A "*Vector"
+            # is unambiguously a collection, so wrap each element into a list
+            # instead of treating the whole vector as one opaque object.
+            if type(result).__name__.endswith("Vector"):
+                return [OsmObject._wrap_sdk_result(item) for item in result]
             from .registry import wrap
             return wrap(result)
 

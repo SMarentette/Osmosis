@@ -48,6 +48,10 @@ class ComponentManager(Generic[T]):
             _, setters, autosizers = OsmObject._method_maps(raw)
             aliases = getattr(self._wrapper_cls, '_kwarg_aliases', {})
             for key, val in kwargs.items():
+                # Accept wrapped Osmosis objects as setter values (e.g.
+                # schedule=<ScheduleRuleset>, space=<Space>) by handing the SDK
+                # the underlying raw object.
+                val = OsmObject.unwrap(val)
                 # Allow wrapper classes to hard-code the exact SDK setter name
                 # for kwargs whose camelCase transform is ambiguous (e.g. POW, TIMES).
                 if key in aliases:
@@ -126,14 +130,15 @@ class ComponentManager(Generic[T]):
                 except TypeError:
                     pass
 
-            # Some SDK types (e.g. ElectricEquipment, Lights, People) require a
-            # Definition object as their sole constructor argument rather than a
-            # Model.  If the caller supplied a kwarg ending in '_definition',
-            # unwrap it and try using it as the constructor argument.  Pop it
-            # from kwargs so the create() loop won't redundantly call its setter.
+            # Some SDK types (e.g. ElectricEquipment, Lights, People,
+            # WaterUseEquipment) require a Definition object as their sole
+            # constructor argument rather than a Model.  If the caller supplied a
+            # 'definition' kwarg (or one ending in '_definition'), unwrap it and
+            # try using it as the constructor argument.  Pop it from kwargs so the
+            # create() loop won't redundantly call its setter.
             if kwargs:
                 for key in list(kwargs.keys()):
-                    if key.endswith("_definition"):
+                    if key == "definition" or key.endswith("_definition"):
                         defn = kwargs[key]
                         raw_defn = defn._os_obj if hasattr(defn, "_os_obj") else defn
                         try:

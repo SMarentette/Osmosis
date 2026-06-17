@@ -50,6 +50,46 @@ def test_snake_case_preserves_lowercase_for_connector_word():
     assert obj.raw.value is False
 
 
+class FakeModelObject:
+    def __init__(self, n):
+        self._n = n
+
+
+FakeModelObject.__module__ = "openstudio.openstudiomodelhvac"
+
+
+class FakeEquipmentVector:
+    """Stand-in for a SWIG ``*Vector`` return: iterable but not a list/tuple."""
+
+    def __init__(self, items):
+        self._items = list(items)
+
+    def __iter__(self):
+        return iter(self._items)
+
+    def __len__(self):
+        return len(self._items)
+
+
+FakeEquipmentVector.__module__ = "openstudio.openstudiomodelhvac"
+
+
+class FakeSpaceLikeLoads:
+    def waterUseEquipment(self):
+        return FakeEquipmentVector([FakeModelObject("a"), FakeModelObject("b")])
+
+
+def test_sdk_vector_return_is_wrapped_as_list():
+    # A SWIG "*Vector" accessor returns a wrapped list, not one opaque object.
+    obj = OsmObject(FakeSpaceLikeLoads())
+
+    loads = obj.water_use_equipment
+
+    assert isinstance(loads, list)
+    assert len(loads) == 2
+    assert all(isinstance(item, OsmObject) for item in loads)
+
+
 class FakeLowercaseAtConnector:
     def setpointatOutdoorLowTemperature(self):
         return 28

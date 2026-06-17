@@ -175,3 +175,48 @@ def test_component_manager_require_by_name_raises_when_missing():
         assert "Missing Schedule" in str(exc)
     else:
         raise AssertionError("Expected KeyError")
+
+
+def test_component_manager_create_uses_definition_kwarg_as_constructor():
+    # WaterUseEquipment must be constructed from a WaterUseEquipmentDefinition;
+    # a plain `definition=` kwarg (not just `*_definition`) drives that.
+    model = osmo.Model.new()
+    hw_def = model.water_use_equipment_definition.create(
+        name="hw_def", peak_flow_rate=0.001, end_use_subcategory="DomesticHotWater"
+    )
+
+    hw_equip = model.water_use_equipment.create(name="hw_equip", definition=hw_def)
+
+    assert hw_equip.name == "hw_equip"
+    assert hw_equip.raw.waterUseEquipmentDefinition().handle() == hw_def.raw.handle()
+
+
+def test_model_get_by_name_returns_concrete_wrapper_and_accepts_class():
+    from osmosis import Space
+
+    model = osmo.Model.new()
+    space = model.space.create(name="My Space")
+
+    by_str = model.get_by_name("Space", "My Space")
+    by_cls = model.get_by_name(Space, "My Space")
+
+    # Concrete Space wrapper either way (not a bare OsmObject).
+    assert isinstance(by_str, Space)
+    assert isinstance(by_cls, Space)
+    assert by_cls.handle == space.handle
+    assert model.require_by_name(Space, "My Space").handle == space.handle
+
+
+def test_component_manager_create_unwraps_wrapped_setter_values():
+    # Wrapped Osmosis objects passed as setter kwargs (space=<Space>) are
+    # unwrapped to their raw SDK object for the SDK setter.
+    model = osmo.Model.new()
+    space = model.space.create(name="S1")
+    hw_def = model.water_use_equipment_definition.create(name="d", peak_flow_rate=0.001)
+
+    hw_equip = model.water_use_equipment.create(
+        name="e", definition=hw_def, space=space
+    )
+
+    assert hw_equip.raw.space().is_initialized()
+    assert hw_equip.raw.space().get().handle() == space.raw.handle()

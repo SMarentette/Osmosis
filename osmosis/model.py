@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 import openstudio
 
@@ -26,6 +26,9 @@ if TYPE_CHECKING:
     from .construction_set import DefaultConstructionSet
     from .infiltration import InfiltrationStandard
     from .weather_file import WeatherFile
+
+# Lets get_by_name(SomeWrapper, ...) be typed as returning SomeWrapper.
+_T = TypeVar("_T", bound=OsmObject)
 
 
 class Model(OsmObject):
@@ -499,19 +502,34 @@ class Model(OsmObject):
         """Return the first plant loop with an exact name match."""
         return self.get_by_name("plant_loop", name)
 
+    @overload
+    def get_by_name(
+        self, object_type: type[_T], name: str, *, case_sensitive: bool = True,
+    ) -> _T | None: ...
+    @overload
+    def get_by_name(
+        self, object_type, name: str, *, case_sensitive: bool = True,
+    ) -> OsmObject | None: ...
+
     def get_by_name(
         self,
         object_type,
         name: str,
         *,
         case_sensitive: bool = True,
-    ) -> OsmObject | None:
+    ):
         """Return the first named object of a type or collection.
 
+        The returned object is the concrete Osmosis wrapper (e.g. a ``Space``),
+        not a bare ``OsmObject``. Pass a wrapper class (e.g.
+        ``model.get_by_name(Space, ...)``) instead of the ``"Space"`` string to
+        also get that type statically.
+
         Args:
-            object_type: A model attribute name, SDK type name, manager, or
-                iterable collection. Examples: "plant_loop",
-                "schedule_ruleset", "plant_loops", or model.schedule_rulesets.
+            object_type: A wrapper class (e.g. ``Space``), a model attribute
+                name, SDK type name, manager, or iterable collection. Examples:
+                ``Space``, "plant_loop", "schedule_ruleset", or
+                model.schedule_rulesets.
             name: Object name to match.
             case_sensitive: Match names exactly by default.
         """
@@ -521,13 +539,22 @@ class Model(OsmObject):
                 return obj
         return None
 
+    @overload
+    def require_by_name(
+        self, object_type: type[_T], name: str, *, case_sensitive: bool = True,
+    ) -> _T: ...
+    @overload
+    def require_by_name(
+        self, object_type, name: str, *, case_sensitive: bool = True,
+    ) -> OsmObject: ...
+
     def require_by_name(
         self,
         object_type,
         name: str,
         *,
         case_sensitive: bool = True,
-    ) -> OsmObject:
+    ):
         """Return a named object, raising KeyError when it is missing."""
         obj = self.get_by_name(
             object_type,
@@ -581,6 +608,10 @@ class Model(OsmObject):
         return result
 
     def _objects_for_name_query(self, object_type) -> Iterable:
+        # Accept a wrapper class (e.g. Space / OsmObject.Space) by its SDK name.
+        if isinstance(object_type, type) and issubclass(object_type, OsmObject):
+            object_type = object_type.__name__
+
         if isinstance(object_type, str):
             object_type = self._resolve_name_query_target(object_type)
 
