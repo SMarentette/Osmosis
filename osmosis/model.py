@@ -714,7 +714,6 @@ class Model(OsmObject):
                     model.floor_plan(property_dict={"hvac_system": rtus})
         """
         from .floor_plan import render_floor_plan
-        from ._bridge import display_diagram
 
         # Normalize keys to the same convention the grouping lookup uses, so a
         # value assigned in the GUI is found by
@@ -729,10 +728,9 @@ class Model(OsmObject):
         title = (self.name or "Model") + " — Floor Plan"
         plan = render_floor_plan(
             self._os_obj, title=title, theme=theme,
-            path=getattr(self, "_path", None),
             property_dict=normalized_props,
         )
-        display_diagram(plan._repr_html_())
+        plan.show()
 
     @property
     def zone_hvac_equipment_lists(self) -> list[OsmObject]:
