@@ -263,6 +263,28 @@ class Model(OsmObject):
 
         return create_schedule_set(self, name, schedules)
 
+    def add_schedule(self, schedules):
+        """Build ScheduleRuleset(s) from one or more ``ScheduleTemplates``.
+
+        Idempotent by name: a schedule already in the model is reused rather
+        than duplicated, so calling this twice won't create copies. Example::
+
+            model.add_schedule(ScheduleTemplates.NECB_A_SERVICE_WATER_HEATING)
+
+        Args:
+            schedules: A ``ScheduleTemplates`` member or a list of them.
+
+        Returns:
+            The created/reused ``ScheduleRuleset``, or a list when a list was
+            supplied.
+        """
+        from .standards.loader import add_schedule
+
+        return add_schedule(self, schedules)
+
+    # Plural alias (accepts one template or a list).
+    add_schedules = add_schedule
+
     def create_construction_set(
         self,
         prefix: str,

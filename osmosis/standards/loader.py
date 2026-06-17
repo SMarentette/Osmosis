@@ -412,6 +412,35 @@ def _schedule_source_name(schedule) -> tuple[str, str]:
     )
 
 
+def add_schedule(model: "Model", schedules):
+    """Build ScheduleRuleset(s) from one or more ``ScheduleTemplates``.
+
+    Idempotent by name: a schedule that already exists in the model (e.g. an
+    NECB schedule pulled in earlier) is reused rather than rebuilt, so calling
+    this twice won't create duplicates.
+
+    Args:
+        model: Target Osmosis model.
+        schedules: A :class:`ScheduleTemplates` member (e.g.
+            ``ScheduleTemplates.NECB_A_SERVICE_WATER_HEATING``) or a list of
+            them.
+
+    Returns:
+        The created/reused :class:`~osmosis.ScheduleRuleset`, or a list of them
+        when a list was supplied.
+    """
+    if schedules is None:
+        raise TypeError("add_schedule requires a ScheduleTemplates value or list")
+
+    is_single = isinstance(schedules, ScheduleTemplates)
+    sequence = [schedules] if is_single else list(schedules)
+    built = []
+    for schedule in sequence:
+        source, sched_name = _schedule_source_name(schedule)
+        built.append(_build_schedule_ruleset(model, source, sched_name))
+    return built[0] if is_single else built
+
+
 def create_schedule_set(
     model: "Model",
     name: str,

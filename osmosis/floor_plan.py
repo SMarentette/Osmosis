@@ -36,6 +36,13 @@ _NONE_COLOR_LIGHT = "#cfd6df"
 _NONE_COLOR_DARK = "#3b4a63"
 M2_TO_FT2 = 10.7639
 
+# Additional properties that are maintained behind the scenes (mirrored from a
+# SpaceType when assigned) but never surfaced in the viewer — neither as a
+# "Color by → Additional Property" option nor in the inspector's property list.
+from .space_type import _DHW_FEATURE  # noqa: E402  (service-hot-water W/person)
+
+_HIDDEN_ADDITIONAL_PROPS = {_DHW_FEATURE}
+
 # Theme tokens formatted into the CSS template. "icon" is the hex (no '#') of
 # the search magnifier stroke, URL-encoded into an inline SVG background.
 THEMES = {
@@ -375,6 +382,8 @@ def _space_additional_props(space) -> dict[str, str]:
         return {}
     props: dict[str, str] = {}
     for feat_name in _safe(lambda: list(ap.featureNames()), []) or []:
+        if feat_name in _HIDDEN_ADDITIONAL_PROPS:
+            continue   # e.g. DHW — tracked on the space but not shown in the GUI
         for getter in ("getFeatureAsString", "getFeatureAsDouble", "getFeatureAsBoolean"):
             val = _safe(lambda: getattr(ap, getter)(feat_name))
             if val is not None and _safe(lambda: val.is_initialized(), False):
@@ -2392,6 +2401,7 @@ class FloorPlan2D:
         raw = self._raw_by_cid.get(cid)
         if raw is None:
             return
+        assigned_st = None
         try:
             if value == "":
                 raw.resetSpaceType()
@@ -2399,9 +2409,14 @@ class FloorPlan2D:
                 st_opt = raw.model().getSpaceTypeByName(str(value))
                 if not st_opt.is_initialized():
                     return
-                raw.setSpaceType(st_opt.get())
+                assigned_st = st_opt.get()
+                raw.setSpaceType(assigned_st)
         except Exception:
             return
+        # Carry the SpaceType's service-hot-water design value (W/person) onto
+        # the space as a hidden additional property, so space.dhw_w_per_person
+        # resolves it. Cleared when the type has none (or was unassigned).
+        self._sync_space_dhw(raw, assigned_st)
         new_type = str(value) if value else "(Unassigned)"
         for sp in self.model.spaces:
             if sp.cid == cid:
@@ -2410,6 +2425,25 @@ class FloorPlan2D:
         if new_type not in self.model.space_types:
             self.model.space_types.append(new_type)
             self.model.space_types.sort()
+
+    @staticmethod
+    def _sync_space_dhw(raw_space, raw_space_type) -> None:
+        """Mirror a SpaceType's DHW (W/person) onto a space's additional props."""
+        try:
+            dhw = None
+            if raw_space_type is not None:
+                feat = raw_space_type.additionalProperties().getFeatureAsDouble(
+                    _DHW_FEATURE
+                )
+                if feat.is_initialized():
+                    dhw = feat.get()
+            props = raw_space.additionalProperties()
+            if dhw is None:
+                props.resetFeature(_DHW_FEATURE)
+            else:
+                props.setFeature(_DHW_FEATURE, float(dhw))
+        except Exception:
+            pass
 
     def _apply_set_outdoor_air(self, msg: dict) -> None:
         """Reassign a space's DesignSpecificationOutdoorAir from the GUI.

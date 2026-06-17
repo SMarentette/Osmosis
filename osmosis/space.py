@@ -5,6 +5,7 @@ import openstudio
 
 from .base import OsmObject
 from .registry import register_custom_wrapper, wrap
+from .space_type import _DHW_FEATURE
 
 
 @register_custom_wrapper("Space")
@@ -204,6 +205,32 @@ class Space(OsmObject):
     def reset_space_type(self) -> None:
         """Clear the assigned space type."""
         self._os_obj.resetSpaceType()
+
+    @property
+    def dhw_w_per_person(self) -> float | None:
+        """Service-hot-water design load in W per person.
+
+        Resolved from the space's own ``dhw_w_per_person`` additional property —
+        which ``Model.floor_plan`` writes when you assign a SpaceType in the GUI
+        — falling back to the assigned :class:`SpaceType`'s
+        :attr:`~osmosis.space_type.SpaceType.dhw_load`. ``None`` when neither is
+        set. Assigning a value writes the space's additional property; assigning
+        ``None`` clears it.
+        """
+        own = self.additional_properties.get(_DHW_FEATURE)
+        if own is not None:
+            return float(own)
+        st = self.space_type
+        return st.dhw_load if st is not None else None
+
+    @dhw_w_per_person.setter
+    def dhw_w_per_person(self, value: float | None) -> None:
+        props = self.additional_properties
+        if value is None:
+            if _DHW_FEATURE in props:
+                delattr(props, _DHW_FEATURE)
+            return
+        setattr(props, _DHW_FEATURE, float(value))
 
     def reset_thermal_zone(self) -> None:
         """Clear the assigned thermal zone."""
