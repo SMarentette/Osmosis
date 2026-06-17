@@ -178,6 +178,26 @@ class AirLoopHVAC(OsmObject):
         )
         return self
 
+    def remove_branch_for_zone(self, zone) -> "AirLoopHVAC":
+        """Remove the demand branch serving *zone* from this air loop."""
+        self._os_obj.removeBranchForZone(OsmObject.unwrap(zone))
+        return self
+
+    def add_availability_manager(self, *managers) -> "AirLoopHVAC":
+        """Attach one or more availability managers to this air loop."""
+        for manager in managers:
+            self._os_obj.addAvailabilityManager(OsmObject.unwrap(manager))
+        return self
+
+    def add_outdoor_air_system(self, name: str | None = None):
+        """Ensure an outdoor-air system exists on this loop and return it.
+
+        Creates an ``AirLoopHVACOutdoorAirSystem`` (with its OA and mechanical
+        ventilation controllers) on the supply inlet node when one is not
+        already present. Returns the wrapped OA system either way.
+        """
+        return wrap(self._ensure_oa_system(name))
+
     def _branch_terminal(self, raw_zone, terminal=None):
         if terminal is not None:
             return OsmObject.unwrap(terminal)

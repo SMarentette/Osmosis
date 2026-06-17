@@ -170,6 +170,37 @@ class OsmObject:
 
         return self._os_obj.remove()
 
+    def autosize_all(self) -> int:
+        """Set every autosizable field on this object to Autosize.
+
+        Calls each ``autosizeX()`` method the SDK object exposes (capacities,
+        flow rates, etc.). Returns the number of fields switched to autosize.
+        """
+        _, _, autosizers = OsmObject._method_maps(self._os_obj)
+        count = 0
+        for method_name in set(autosizers.values()):
+            try:
+                getattr(self._os_obj, method_name)()
+                count += 1
+            except Exception:
+                continue
+        return count
+
+    def clone(self, model) -> "OsmObject | None":
+        """Clone this object into *model* and return the wrapped copy.
+
+        Args:
+            model: The target model (an Osmosis ``Model`` or a raw SDK Model).
+
+        Returns:
+            The cloned object, wrapped as its concrete Osmosis type, or ``None``
+            when the SDK does not produce a usable copy.
+        """
+        from .registry import wrap
+
+        cloned = self._os_obj.clone(OsmObject.unwrap(model))
+        return wrap(cloned)
+
     def __getattr__(self, name: str) -> Any:
         """
         Map attribute access to SDK getter methods.

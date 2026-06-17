@@ -213,6 +213,9 @@ class SpaceShape:
     cooling_plant: str = ""
     construction_set: str = ""
     additional_props: dict = field(default_factory=dict)
+    # Raw openstudio Space, kept for writing GUI-assigned properties back to the
+    # model. Excluded from repr/compare; never serialized into the JS payload.
+    raw: Any = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -379,6 +382,7 @@ def extract_floor_plan(model) -> FloorPlanModel:
             cooling_plant=cooling,
             construction_set=cs_name,
             additional_props=add_props,
+            raw=space,
         ))
 
     levels = sorted(level_z, key=lambda name: (level_z[name], name))
@@ -482,6 +486,15 @@ _CSS = """
 #{wid} .fp-search::placeholder {{ color: {faint}; }}
 #{wid} .fp-search:focus {{ border-color: {accent}; background-color: {panel};
   box-shadow: 0 0 0 3px {accent_soft}; }}
+#{wid} .fp-bulkbar {{ display: flex; align-items: center; gap: 6px; margin-top: 7px; }}
+#{wid} .fp-bulkbar button {{ cursor: pointer; border: 1px solid {accent_border};
+  background: {accent_soft}; color: {accent}; border-radius: 8px;
+  padding: 4px 9px; font-size: 11.5px; font-weight: 600; white-space: nowrap; }}
+#{wid} .fp-bulkbar button:hover {{ border-color: {accent}; }}
+#{wid} .fp-bulkbar .fp-selclear {{ background: {chip_bg}; color: {muted};
+  border-color: {border2}; }}
+#{wid} .fp-selcount {{ font-size: 11px; color: {faint}; margin-left: auto;
+  white-space: nowrap; }}
 #{wid} .fp-list {{ flex: 1 1 auto; overflow-y: auto; padding: 0 8px 8px; }}
 #{wid} .fp-lvl-head {{ position: sticky; top: 0; z-index: 2; background: {panel};
   font-size: 10.5px; font-weight: 700; letter-spacing: .08em;
@@ -545,6 +558,20 @@ _CSS = """
 #{wid} .fp-kv .k {{ color: {muted}; flex: none; }}
 #{wid} .fp-kv .v {{ font-weight: 600; color: {text2}; text-align: right;
   word-break: break-word; min-width: 0; }}
+#{wid} .fp-edit-head {{ font-size: 10.5px; font-weight: 700; letter-spacing: .08em;
+  text-transform: uppercase; color: {faint}; margin: 11px 0 3px; }}
+#{wid} .fp-kv-edit {{ align-items: center; }}
+#{wid} .fp-kv-edit select {{ border: 1px solid {border2}; border-radius: 7px;
+  padding: 4px 7px; background: {input_bg}; color: {text}; cursor: pointer;
+  font-size: 12px; max-width: 60%; }}
+#{wid} .fp-kv-edit select:hover {{ border-color: {accent_border}; }}
+#{wid} .fp-kv-edit select:focus {{ border-color: {accent}; outline: none;
+  box-shadow: 0 0 0 3px {accent_soft}; }}
+#{wid} .fp-sel-list {{ display: flex; flex-direction: column; gap: 1px; }}
+#{wid} .fp-sel-item {{ font-size: 11.5px; color: {text2}; padding: 2px 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  border-bottom: 1px solid {border}; }}
+#{wid} .fp-sel-item.muted {{ color: {faint}; border-bottom: none; }}
 #{wid} .fp-legend-sec {{ flex: 1 1 45%; min-height: 0; display: flex;
   flex-direction: column; border-top: 1px solid {border}; }}
 #{wid} .fp-legend-body {{ flex: 1 1 auto; min-height: 0; overflow-y: auto;
@@ -630,6 +657,7 @@ function render({ model, el }) {
   var P = model.get("payload");
   var data = P.info;
   var meta = { additional_prop_names: P.additional_prop_names };
+  var editableProps = P.editable_props || {};   // {name: [allowed values]}
   var W = P.width, H = P.height;
   var stage = root.querySelector('.fp-stage');
   var svg = root.querySelector('svg.fp-svg');
@@ -641,7 +669,8 @@ function render({ model, el }) {
   var ovLayer = root.querySelector('.fp-ov-layer');
   var PALETTE = P.palette;
   var NONE_COLOR = P.none_color;
-  var selCid = null;
+  var selected = new Set();   // multi-select: every selected space cid
+  var primaryCid = null;      // last-clicked cid (drives single-space inspector)
   var colorMap = {};
   var cbKey = 'type', cbProp = '';
   var hiddenVals = {};
@@ -785,6 +814,65 @@ function render({ model, el }) {
     return '<div class="fp-kv"><span class="k">' + esc(k)
       + '</span><span class="v">' + esc(v || '—') + '</span></div>';
   }
+  // Write one assignment back to the model (kernel) + update local state. The
+  // caller is responsible for recoloring afterwards (so bulk writes recolor
+  // once, not once per space).
+  function writeSpaceProp(cid, name, value) {
+    sendToKernel({ kind: 'fp_set_prop', cid: cid, name: name, value: value });
+    var info = data[cid];
+    if (info) {
+      info.additional_props = info.additional_props || {};
+      if (value === '') delete info.additional_props[name];
+      else info.additional_props[name] = value;
+    }
+  }
+  function recolorAfterAssign(name) {
+    if (cbKey === 'additional_props' && cbProp === name) recolor(cbKey, cbProp);
+    else applyColors();
+  }
+  // Apply an assignment to every selected space (bulk) or just one.
+  function assignProp(name, value) {
+    selected.forEach(function(cid) { writeSpaceProp(cid, name, value); });
+    recolorAfterAssign(name);
+    refreshInspect();
+  }
+
+  function optionsFor(name, cur) {
+    var opts = '<option value="">— none —</option>';
+    editableProps[name].forEach(function(v) {
+      opts += '<option value="' + esc(v) + '"'
+        + (v === cur ? ' selected' : '') + '>' + esc(v) + '</option>';
+    });
+    return opts;
+  }
+  function bindEditSelects() {
+    inspect.querySelectorAll('.fp-prop-edit').forEach(function(sel) {
+      sel.addEventListener('change', function() {
+        if (sel.value === '__mixed__') return;
+        assignProp(sel.getAttribute('data-name'), sel.value);
+      });
+    });
+  }
+
+  // Refresh the right-hand inspector to match the current selection: a
+  // placeholder when empty, full details for a single space, or a bulk-assign
+  // panel when several are selected.
+  function refreshInspect() {
+    if (selected.size === 0) {
+      inspect.innerHTML = '<span class="muted">Select a space in the list or '
+        + 'plan to inspect it. Ctrl-click to add more; Shift-click (or '
+        + '“Select filtered”) to grab everything in the list.</span>';
+      return;
+    }
+    if (selected.size === 1) {
+      var only = primaryCid && selected.has(primaryCid)
+        ? primaryCid : selected.values().next().value;
+      showInspect(data[only]);
+    } else {
+      showBulkInspect();
+    }
+  }
+
   function showInspect(info) {
     var ft2 = info.area * 10.7639;
     var h = '<h4>' + esc(info.name) + '</h4>'
@@ -796,46 +884,138 @@ function render({ model, el }) {
     if (info.cooling_plant) h += kv('Cooling Plant', info.cooling_plant);
     if (info.construction_set) h += kv('Construction Set', info.construction_set);
     var ap = info.additional_props || {};
-    Object.keys(ap).sort().forEach(function(k) { h += kv(k, ap[k]); });
+    var editKeys = Object.keys(editableProps);
+    var editSet = {};
+    editKeys.forEach(function(k) { editSet[k] = true; });
+    // Read-only additional properties first; editable ones are dropdowns below.
+    Object.keys(ap).sort().forEach(function(k) { if (!editSet[k]) h += kv(k, ap[k]); });
+    if (editKeys.length) {
+      h += '<div class="fp-edit-head">Assign</div>';
+      editKeys.sort().forEach(function(name) {
+        var cur = (ap[name] != null) ? String(ap[name]) : '';
+        h += '<div class="fp-kv fp-kv-edit"><span class="k">' + esc(name)
+          + '</span><select class="fp-prop-edit" data-name="' + esc(name)
+          + '">' + optionsFor(name, cur) + '</select></div>';
+      });
+    }
     inspect.innerHTML = h;
+    bindEditSelects();
+  }
+
+  function showBulkInspect() {
+    var cids = Array.from(selected);
+    var totalArea = 0;
+    cids.forEach(function(c) { var i = data[c]; if (i) totalArea += i.area; });
+    var h = '<h4>' + cids.length + ' spaces selected</h4>'
+      + kv('Total Floor Area', totalArea.toFixed(1) + ' m² · '
+          + (totalArea * 10.7639).toFixed(0) + ' ft²');
+    var editKeys = Object.keys(editableProps);
+    if (editKeys.length) {
+      h += '<div class="fp-edit-head">Bulk assign</div>';
+      editKeys.sort().forEach(function(name) {
+        // Show the shared value if every selected space agrees, else “mixed”.
+        var seen = {};
+        cids.forEach(function(c) {
+          var ap = (data[c] || {}).additional_props || {};
+          seen[ap[name] != null ? String(ap[name]) : ''] = true;
+        });
+        var vals = Object.keys(seen);
+        var cur = vals.length === 1 ? vals[0] : '__mixed__';
+        var opts = (cur === '__mixed__')
+          ? '<option value="__mixed__" selected>— mixed —</option>'
+            + optionsFor(name, '__mixed__')
+          : optionsFor(name, cur);
+        h += '<div class="fp-kv fp-kv-edit"><span class="k">' + esc(name)
+          + '</span><select class="fp-prop-edit" data-name="' + esc(name)
+          + '">' + opts + '</select></div>';
+      });
+    }
+    h += '<div class="fp-edit-head">Spaces</div><div class="fp-sel-list">';
+    cids.slice(0, 60).forEach(function(c) {
+      var i = data[c];
+      if (i) h += '<div class="fp-sel-item" title="' + esc(i.name) + '">'
+        + esc(i.name) + '</div>';
+    });
+    if (cids.length > 60)
+      h += '<div class="fp-sel-item muted">+' + (cids.length - 60) + ' more…</div>';
+    h += '</div>';
+    inspect.innerHTML = h;
+    bindEditSelects();
   }
 
   // ---------- selection (two-way) ----------
+  // Paint .sel on every selected space (plan polygons + list rows), clearing
+  // any that are no longer selected, and update the selected-count chip.
+  function paintSel() {
+    root.querySelectorAll('.sp.sel').forEach(function(el) {
+      if (!selected.has(el.getAttribute('data-cid'))) el.classList.remove('sel');
+    });
+    listEl.querySelectorAll('.fp-row.sel').forEach(function(el) {
+      if (!selected.has(el.getAttribute('data-cid'))) el.classList.remove('sel');
+    });
+    selected.forEach(function(cid) {
+      root.querySelectorAll('.sp[data-cid="' + cid + '"]').forEach(function(el) { el.classList.add('sel'); });
+      var row = listEl.querySelector('.fp-row[data-cid="' + cid + '"]');
+      if (row) row.classList.add('sel');
+    });
+    var count = root.querySelector('.fp-selcount');
+    if (count) count.textContent = selected.size ? (selected.size + ' selected') : '';
+  }
+
+  function focusOnCid(cid) {
+    var polys = root.querySelectorAll('.sp[data-cid="' + cid + '"]');
+    if (!polys.length) return;
+    var bx = Infinity, by = Infinity, bX = -Infinity, bY = -Infinity;
+    polys.forEach(function(el) {
+      var b = el.getBBox();
+      bx = Math.min(bx, b.x); by = Math.min(by, b.y);
+      bX = Math.max(bX, b.x + b.width); bY = Math.max(bY, b.y + b.height);
+    });
+    focusBox(bx, by, bX - bx, bY - by, 0.30, true);
+  }
+
+  // Select every space whose list row is currently visible (i.e. matches the
+  // search filter) — the bulk path for "assign all of these at once".
+  function selectAllFiltered() {
+    selected.clear();
+    listEl.querySelectorAll('.fp-row').forEach(function(row) {
+      if (!row.classList.contains('hide')) selected.add(row.getAttribute('data-cid'));
+    });
+    primaryCid = null;
+    paintSel();
+    refreshInspect();
+  }
+
+  // opts: additive (Ctrl/Cmd — toggle one), range (Shift — select all
+  // filtered), scrollList, focus (zoom the plan to the space).
   function select(cid, opts) {
     opts = opts || {};
-    if (selCid) {
-      root.querySelectorAll('.sp[data-cid="' + selCid + '"]').forEach(function(el) { el.classList.remove('sel'); });
-      var prow = listEl.querySelector('.fp-row[data-cid="' + selCid + '"]');
-      if (prow) prow.classList.remove('sel');
-    }
-    selCid = cid;
     var info = data[cid];
     if (!info) return;
-    if (info.level !== currentLevel()) setLevel(info.level, { fit: false });
-    var polys = root.querySelectorAll('.sp[data-cid="' + cid + '"]');
-    polys.forEach(function(el) { el.classList.add('sel'); });
-    var row = listEl.querySelector('.fp-row[data-cid="' + cid + '"]');
-    if (row) {
-      row.classList.add('sel');
-      if (opts.scrollList) row.scrollIntoView({ block: 'nearest' });
+    if (opts.range) { selectAllFiltered(); primaryCid = cid; return; }
+    if (opts.additive) {
+      if (selected.has(cid)) { selected.delete(cid); if (primaryCid === cid) primaryCid = null; }
+      else { selected.add(cid); primaryCid = cid; }
+    } else {
+      selected.clear();
+      selected.add(cid);
+      primaryCid = cid;
+      if (info.level !== currentLevel()) setLevel(info.level, { fit: false });
     }
-    showInspect(info);
-    if (opts.focus && polys.length) {
-      var bx = Infinity, by = Infinity, bX = -Infinity, bY = -Infinity;
-      polys.forEach(function(el) {
-        var b = el.getBBox();
-        bx = Math.min(bx, b.x); by = Math.min(by, b.y);
-        bX = Math.max(bX, b.x + b.width); bY = Math.max(bY, b.y + b.height);
-      });
-      focusBox(bx, by, bX - bx, bY - by, 0.30, true);
+    paintSel();
+    refreshInspect();
+    if (opts.scrollList) {
+      var row = listEl.querySelector('.fp-row[data-cid="' + cid + '"]');
+      if (row) row.scrollIntoView({ block: 'nearest' });
     }
+    if (opts.focus && !opts.additive) focusOnCid(cid);
   }
 
   root.querySelectorAll('.sp').forEach(function(el) {
     var cid = el.getAttribute('data-cid');
     el.addEventListener('click', function(e) {
       e.stopPropagation();
-      select(cid, { scrollList: true });
+      select(cid, { scrollList: true, additive: e.ctrlKey || e.metaKey, range: e.shiftKey });
     });
     var info = data[cid];
     var t = document.createElementNS('http://www.w3.org/2000/svg', 'title');
@@ -844,8 +1024,10 @@ function render({ model, el }) {
   });
 
   listEl.querySelectorAll('.fp-row').forEach(function(row) {
-    row.addEventListener('click', function() {
-      select(row.getAttribute('data-cid'), { focus: true });
+    row.addEventListener('click', function(e) {
+      var mod = e.ctrlKey || e.metaKey || e.shiftKey;
+      select(row.getAttribute('data-cid'),
+        { focus: !mod, additive: e.ctrlKey || e.metaKey, range: e.shiftKey });
     });
   });
   listEl.querySelectorAll('.fp-lvl-head').forEach(function(h) {
@@ -947,6 +1129,17 @@ function render({ model, el }) {
   // ---------- search ----------
   var search = root.querySelector('.fp-search');
   var noRes = root.querySelector('.fp-noresults');
+  var selAllBtn = root.querySelector('.fp-selall');
+  function filteredCount() {
+    var n = 0;
+    listEl.querySelectorAll('.fp-row').forEach(function(row) {
+      if (!row.classList.contains('hide')) n++;
+    });
+    return n;
+  }
+  function syncSelAllLabel() {
+    if (selAllBtn) selAllBtn.textContent = 'Select filtered (' + filteredCount() + ')';
+  }
   search.addEventListener('input', function() {
     var q = search.value.trim().toLowerCase();
     var hits = 0;
@@ -969,7 +1162,16 @@ function render({ model, el }) {
       var hay = (info.name + ' ' + (info.type || '') + ' ' + (info.zone || '')).toLowerCase();
       el.classList.toggle('dim', !!q && hay.indexOf(q) < 0);
     });
+    syncSelAllLabel();
   });
+
+  // ---------- bulk select buttons ----------
+  if (selAllBtn) selAllBtn.addEventListener('click', selectAllFiltered);
+  var selClearBtn = root.querySelector('.fp-selclear');
+  if (selClearBtn) selClearBtn.addEventListener('click', function() {
+    selected.clear(); primaryCid = null; paintSel(); refreshInspect();
+  });
+  syncSelAllLabel();
 
   // ---------- labels ----------
   var lblChk = root.querySelector('.fp-labels');
@@ -1201,6 +1403,7 @@ class FloorPlan2D:
         title: str = "Floor Plan",
         theme: str = "dark",
         base_dir: "Path | str | None" = None,
+        property_dict: dict[str, list] | None = None,
     ):
         self.model = model
         self.title = title
@@ -1209,6 +1412,19 @@ class FloorPlan2D:
         # PDF overlays keyed by level, loaded from the shared ./overlay/ folder.
         self._overlays = _load_overlays(self._base_dir)
         self._widget: Any = None     # anywidget view, set by _make_floorplan_widget
+        # Editable additional properties: {name: [allowed values]}. Each gets a
+        # dropdown in the inspector; picking a value writes it back to the space.
+        self._editable_props: dict[str, list[str]] = {}
+        for name, values in (property_dict or {}).items():
+            self._editable_props[name] = [str(v) for v in values]
+        # cid -> raw openstudio Space, for writing assigned values back.
+        self._raw_by_cid = {sp.cid: sp.raw for sp in model.spaces}
+        # Editable property names show up in "Color by → Additional Property"
+        # even before any space has been assigned a value.
+        for name in self._editable_props:
+            if name not in model.additional_prop_names:
+                model.additional_prop_names.append(name)
+        model.additional_prop_names.sort()
 
     def show(self) -> None:
         """Display the interactive floor plan (anywidget when available)."""
@@ -1470,6 +1686,39 @@ class FloorPlan2D:
                     target["locked"] = bool(cfg["locked"])
         _save_overlays(self._overlays, self._base_dir)
 
+    # ---- editable additional properties ----------------------------------- #
+
+    def _apply_set_prop(self, msg: dict) -> None:
+        """Write a GUI-assigned additional property back to the space.
+
+        An empty value resets (clears) the feature. The in-memory model is kept
+        in sync so a later re-render shows the assignment.
+        """
+        cid = msg.get("cid")
+        name = msg.get("name")
+        value = msg.get("value", "")
+        if not cid or not name:
+            return
+        raw = self._raw_by_cid.get(cid)
+        if raw is None:
+            return
+        try:
+            props = raw.additionalProperties()
+            if value == "":
+                props.resetFeature(name)
+            else:
+                props.setFeature(name, str(value))
+        except Exception:
+            return
+        # Mirror the change into the extracted model so re-renders stay current.
+        for sp in self.model.spaces:
+            if sp.cid == cid:
+                if value == "":
+                    sp.additional_props.pop(name, None)
+                else:
+                    sp.additional_props[name] = str(value)
+                break
+
     # ---- payload / markup -------------------------------------------------- #
 
     def _build_payload(self) -> dict:
@@ -1485,6 +1734,7 @@ class FloorPlan2D:
         return {
             "info": info,
             "additional_prop_names": m.additional_prop_names,
+            "editable_props": self._editable_props,
             "levels": list(m.levels),
             "overlays": overlays,
             "palette": _PALETTE,
@@ -1528,6 +1778,11 @@ class FloorPlan2D:
     <div class="fp-side">
       <div class="fp-search-wrap">
         <input class="fp-search" type="search" placeholder="Search spaces…">
+        <div class="fp-bulkbar">
+          <button class="fp-selall" title="Select every space currently listed (also: Shift-click a space)">Select filtered</button>
+          <button class="fp-selclear" title="Clear the current selection">Clear</button>
+          <span class="fp-selcount"></span>
+        </div>
       </div>
       <div class="fp-list fp-scroll">{self._space_list()}</div>
     </div>
@@ -1649,6 +1904,8 @@ def _make_floorplan_widget(view: "FloorPlan2D"):
                 self._view._apply_overlay_remove(content)
             elif kind == "fp_overlay_save":
                 self._view._apply_overlay_save(content)
+            elif kind == "fp_set_prop":
+                self._view._apply_set_prop(content)
 
     widget = _FloorPlanWidget(
         payload=view._build_payload(),
@@ -1662,7 +1919,9 @@ def _make_floorplan_widget(view: "FloorPlan2D"):
 def render_floor_plan(
     model, title: str = "Floor Plan", theme: str = "dark",
     base_dir: "Path | str | None" = None,
+    property_dict: dict[str, list] | None = None,
 ) -> FloorPlan2D:
     return FloorPlan2D(
         extract_floor_plan(model), title=title, theme=theme, base_dir=base_dir,
+        property_dict=property_dict,
     )
