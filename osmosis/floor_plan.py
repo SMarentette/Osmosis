@@ -213,6 +213,8 @@ class SpaceShape:
     cooling_plant: str = ""
     construction_set: str = ""
     additional_props: dict = field(default_factory=dict)
+    # 3D world-space surfaces (walls/roof/floor + sub-surfaces) for the 3D view.
+    surfaces_3d: list = field(default_factory=list, repr=False, compare=False)
     # Raw openstudio Space, kept for writing GUI-assigned properties back to the
     # model. Excluded from repr/compare; never serialized into the JS payload.
     raw: Any = field(default=None, repr=False, compare=False)
@@ -257,6 +259,38 @@ def _space_floor_polygons(space) -> tuple[list[list[tuple[float, float]]], float
         if len(ring) >= 3:
             polygons.append(ring)
     return polygons, (min(zs) if zs else 0.0)
+
+
+def _space_surfaces_3d(space) -> list[dict]:
+    """Return all surfaces with 3D world-space vertices and their sub-surfaces."""
+    transform = _safe(lambda: space.transformation())
+    result = []
+    for surface in _safe(lambda: list(space.surfaces()), []) or []:
+        stype = (_safe(lambda: surface.surfaceType(), "") or "").strip().lower()
+        bc = (_safe(lambda: surface.outsideBoundaryCondition(), "") or "").strip().lower()
+        verts = _safe(lambda: surface.vertices(), []) or []
+        if transform is not None:
+            verts = _safe(lambda: transform * verts, verts) or verts
+        pts = [
+            [round(float(v.x()), 3), round(float(v.y()), 3), round(float(v.z()), 3)]
+            for v in verts
+        ]
+        if len(pts) < 3:
+            continue
+        subs = []
+        for ss in _safe(lambda: list(surface.subSurfaces()), []) or []:
+            sv = _safe(lambda: ss.vertices(), []) or []
+            if transform is not None:
+                sv = _safe(lambda: transform * sv, sv) or sv
+            ss_pts = [
+                [round(float(v.x()), 3), round(float(v.y()), 3), round(float(v.z()), 3)]
+                for v in sv
+            ]
+            ss_type = (_safe(lambda: ss.subSurfaceType(), "") or "").strip().lower()
+            if len(ss_pts) >= 3:
+                subs.append({"t": ss_type, "v": ss_pts})
+        result.append({"t": stype, "bc": bc, "v": pts, "s": subs})
+    return result
 
 
 def _zone_plants(zone) -> tuple[str, str]:
@@ -382,6 +416,7 @@ def extract_floor_plan(model) -> FloorPlanModel:
             cooling_plant=cooling,
             construction_set=cs_name,
             additional_props=add_props,
+            surfaces_3d=_space_surfaces_3d(space),
             raw=space,
         ))
 
@@ -527,6 +562,35 @@ _CSS = """
 #{wid} svg.fp-svg {{ display: block; width: 100%; height: 100%; cursor: grab;
   touch-action: none; }}
 #{wid} svg.fp-svg.grabbing {{ cursor: grabbing; }}
+/* ---- view tabs (2D / 3D) ---- */
+#{wid} .fp-view-tabs {{ display: flex; gap: 2px; background: {chip_bg};
+  border: 1px solid {border2}; border-radius: 9px; padding: 3px; }}
+#{wid} .fp-view-tab {{ cursor: pointer; border: none; border-radius: 7px;
+  padding: 4px 14px; background: transparent; color: {muted}; font-weight: 700;
+  font-size: 12.5px; transition: all .12s; }}
+#{wid} .fp-view-tab:hover {{ color: {text}; }}
+#{wid} .fp-view-tab.active {{ background: {chip_active}; color: {accent};
+  box-shadow: 0 1px 3px {shadow}; }}
+/* ---- 2D / 3D panes ---- */
+#{wid} .fp-2d-pane, #{wid} .fp-3d-pane {{ position: absolute; inset: 0; overflow: hidden; }}
+#{wid} svg.fp-3d-svg {{ display: block; width: 100%; height: 100%;
+  cursor: grab; touch-action: none; }}
+#{wid} svg.fp-3d-svg.drag3 {{ cursor: grabbing; }}
+#{wid} .fp-3d-overlay {{ position: absolute; bottom: 10px; right: 10px;
+  display: flex; flex-direction: column; align-items: flex-end; gap: 6px;
+  pointer-events: none; }}
+#{wid} .fp-3d-overlay > * {{ pointer-events: auto; }}
+#{wid} .fp-3d-views {{ display: inline-flex; background: {chip_bg};
+  border: 1px solid {border2}; border-radius: 8px; padding: 2px; gap: 2px; }}
+#{wid} .fp-3d-views button {{ cursor: pointer; border: none; border-radius: 6px;
+  padding: 4px 11px; background: transparent; font: inherit; font-size: 12px;
+  font-weight: 600; color: {muted}; transition: all .12s; }}
+#{wid} .fp-3d-views button:hover {{ color: {text}; }}
+#{wid} .fp-3d-views button.active {{ background: {chip_active}; color: {accent};
+  box-shadow: 0 1px 2px {shadow}; }}
+#{wid} .fp-3d-hint {{ position: absolute; bottom: 10px; left: 50%;
+  transform: translateX(-50%); font-size: 11px; color: {muted};
+  pointer-events: none; white-space: nowrap; opacity: 0.55; }}
 #{wid} .sp {{ stroke: {sp_stroke}; stroke-width: 1.1;
   vector-effect: non-scaling-stroke; cursor: pointer; fill-opacity: .88;
   transition: fill-opacity .12s; }}
@@ -674,6 +738,7 @@ function render({ model, el }) {
   var colorMap = {};
   var cbKey = 'type', cbProp = '';
   var hiddenVals = {};
+  var update3d = function() {};   // reassigned by the 3D view block (if present)
 
   // ---------- PDF overlays (per level) ----------
   var overlays = {};
@@ -960,6 +1025,7 @@ function render({ model, el }) {
     });
     var count = root.querySelector('.fp-selcount');
     if (count) count.textContent = selected.size ? (selected.size + ' selected') : '';
+    update3d();   // keep the 3D view's highlighted spaces in sync
   }
 
   function focusOnCid(cid) {
@@ -1404,6 +1470,237 @@ function render({ model, el }) {
     }
   });
 
+  // ======== 3D VIEW ========
+  var data3d = P.threed || null;
+  if (data3d && data3d.spaces && Object.keys(data3d.spaces).length) {
+    var NS3 = 'http://www.w3.org/2000/svg';
+    var svg3 = root.querySelector('svg.fp-3d-svg');
+    var W3 = 860, H3 = 540;
+    svg3.setAttribute('viewBox', '0 0 ' + W3 + ' ' + H3);
+
+    var az3 = -1.05, el3 = 0.42, zoom3 = 1, panX3 = 0, panY3 = 0;
+    var mode3 = 'wire';  // 'wire' | 'fill'
+    var base3 = (Math.min(W3, H3) * 0.44) / (data3d.radius || 1);
+
+    var gCtx3 = document.createElementNS(NS3, 'g');
+    var gSel3 = document.createElementNS(NS3, 'g');
+    var gSub3 = document.createElementNS(NS3, 'g');
+    svg3.appendChild(gCtx3); svg3.appendChild(gSel3); svg3.appendChild(gSub3);
+
+    // Pre-build one <line> per surface edge for the wireframe context.
+    var ctx3Segs = [];
+    Object.keys(data3d.spaces).forEach(function(cid) {
+      (data3d.spaces[cid] || []).forEach(function(surf) {
+        var v = surf.v, n = v.length;
+        for (var i = 0; i < n; i++) {
+          var ln = document.createElementNS(NS3, 'line');
+          ln.setAttribute('stroke', '#94a3b8');
+          ln.setAttribute('stroke-width', '0.5');
+          gCtx3.appendChild(ln);
+          ctx3Segs.push({ cid: cid, a: v[i], b: v[(i + 1) % n] });
+        }
+      });
+    });
+
+    var rx3, ry3, rz3, ux3, uy3, uz3, sc3;
+    function cam3() {
+      var ca = Math.cos(az3), sa = Math.sin(az3);
+      var ce = Math.cos(el3), se = Math.sin(el3);
+      var fx = ce * ca, fy = ce * sa, fz = se;
+      rx3 = fy; ry3 = -fx; rz3 = 0;
+      var rl = Math.hypot(rx3, ry3) || 1; rx3 /= rl; ry3 /= rl;
+      ux3 = ry3 * fz - rz3 * fy; uy3 = rz3 * fx - rx3 * fz; uz3 = rx3 * fy - ry3 * fx;
+      sc3 = base3 * zoom3;
+    }
+    function px3(x, y, z) { return W3 / 2 + panX3 + (x * rx3 + y * ry3 + z * rz3) * sc3; }
+    function py3(x, y, z) { return H3 / 2 + panY3 - (x * ux3 + y * uy3 + z * uz3) * sc3; }
+    function depth3(verts) {
+      var ca = Math.cos(az3), sa = Math.sin(az3), ce = Math.cos(el3), se = Math.sin(el3);
+      var fx = ce * ca, fy = ce * sa, fz = se, s = 0;
+      for (var i = 0; i < verts.length; i++)
+        s += verts[i][0] * fx + verts[i][1] * fy + verts[i][2] * fz;
+      return s / (verts.length || 1);
+    }
+
+    var SURF_RGB = {
+      wall: [206, 211, 220], roof: [150, 116, 96], roofceiling: [150, 116, 96],
+      floor: [120, 128, 140]
+    };
+    var SUB_RGB = {
+      fixedwindow: [125, 205, 238], operablewindow: [125, 205, 238],
+      glassdoor: [125, 205, 238], skylight: [125, 205, 238],
+      tubulardaylightdome: [125, 205, 238], tubulardaylightdiffuser: [125, 205, 238],
+      fixeddoor: [228, 152, 92], door: [228, 152, 92], overheaddoor: [228, 152, 92]
+    };
+    var EXT_BC = { outdoors: 1, ground: 1, groundfcfactormethod: 1,
+      groundslabpreprocessoraverage: 1, groundbasementpreprocessoraveragewall: 1,
+      foundation: 1 };
+
+    function normal3(v) {
+      var nx = 0, ny = 0, nz = 0, a, b;
+      for (var i = 0; i < v.length; i++) {
+        a = v[i]; b = v[(i + 1) % v.length];
+        nx += (a[1] - b[1]) * (a[2] + b[2]);
+        ny += (a[2] - b[2]) * (a[0] + b[0]);
+        nz += (a[0] - b[0]) * (a[1] + b[1]);
+      }
+      var L = Math.hypot(nx, ny, nz) || 1;
+      return [nx / L, ny / L, nz / L];
+    }
+    function rgbaShade(rgb, shade, a) {
+      return 'rgba(' + Math.round(rgb[0] * shade) + ',' + Math.round(rgb[1] * shade)
+        + ',' + Math.round(rgb[2] * shade) + ',' + a + ')';
+    }
+    function mkPoly3(verts, fill, stroke, sw) {
+      var pts = verts.map(function(v) {
+        return px3(v[0], v[1], v[2]).toFixed(1) + ',' + py3(v[0], v[1], v[2]).toFixed(1);
+      }).join(' ');
+      var elp = document.createElementNS(NS3, 'polygon');
+      elp.setAttribute('points', pts);
+      elp.setAttribute('fill', fill);
+      elp.setAttribute('stroke', stroke);
+      elp.setAttribute('stroke-width', String(sw));
+      elp.setAttribute('stroke-linejoin', 'round');
+      return elp;
+    }
+
+    update3d = function() {
+      if (!svg3 || svg3.closest('.fp-3d-pane').style.display === 'none') return;
+      cam3();
+      var anySelected = selected.size > 0;
+      var fill = (mode3 === 'fill');
+      var fwd = [Math.cos(el3) * Math.cos(az3), Math.cos(el3) * Math.sin(az3), Math.sin(el3)];
+
+      for (var i = 0; i < ctx3Segs.length; i++) {
+        var seg = ctx3Segs[i], ln = gCtx3.children[i];
+        if (fill) { ln.style.display = 'none'; continue; }
+        ln.style.display = '';
+        ln.setAttribute('stroke-opacity', (anySelected && !selected.has(seg.cid)) ? '0.07' : '0.35');
+        var a = seg.a, b = seg.b;
+        ln.setAttribute('x1', px3(a[0], a[1], a[2]).toFixed(1));
+        ln.setAttribute('y1', py3(a[0], a[1], a[2]).toFixed(1));
+        ln.setAttribute('x2', px3(b[0], b[1], b[2]).toFixed(1));
+        ln.setAttribute('y2', py3(b[0], b[1], b[2]).toFixed(1));
+      }
+
+      while (gSel3.firstChild) gSel3.removeChild(gSel3.firstChild);
+      while (gSub3.firstChild) gSub3.removeChild(gSub3.firstChild);
+      if (!fill && !anySelected) return;
+      var cids = fill ? Object.keys(data3d.spaces) : Array.from(selected);
+      var single = selected.size === 1;
+
+      var items = [];
+      cids.forEach(function(cid) {
+        var isSel = selected.has(cid);
+        (data3d.spaces[cid] || []).forEach(function(surf) {
+          var ext = EXT_BC[surf.bc] || surf.t === 'roofceiling' || surf.t === 'roof';
+          var n = normal3(surf.v);
+          var signed = n[0] * fwd[0] + n[1] * fwd[1] + n[2] * fwd[2];
+          var shade = 0.5 + 0.5 * Math.abs(signed);
+          var draw = false, sAlpha = 1.0, cull = false;
+          if (fill) {
+            if (isSel) { draw = true; sAlpha = 0.95; }
+            else if (anySelected) { draw = ext; sAlpha = 0.07; cull = true; }
+            else { draw = ext; sAlpha = (surf.t === 'floor') ? 0.9 : 1.0; cull = true; }
+          } else {
+            draw = isSel; sAlpha = 0.5;
+          }
+          if (draw && cull && signed <= 0) return;
+          if (draw) {
+            var base = SURF_RGB[surf.t] || [188, 196, 208];
+            var f = rgbaShade(base, shade, sAlpha);
+            var s = isSel ? 'rgba(96,165,250,0.95)'
+                          : rgbaShade(base, shade * 0.62, Math.min(1, sAlpha));
+            items.push({ v: surf.v, fill: f, stroke: s, sw: isSel ? 1.5 : 0.5,
+                         dep: depth3(surf.v) });
+          }
+          var showSub = (fill && (isSel || !anySelected)) || (!fill && single && isSel);
+          if (showSub && (isSel || ext)) {
+            (surf.s || []).forEach(function(ss) {
+              var base = SUB_RGB[ss.t] || [125, 205, 238];
+              var a = (anySelected && !isSel) ? 0.16 : 0.78;
+              items.push({
+                v: ss.v,
+                fill: rgbaShade(base, 0.9 + 0.1 * Math.abs(signed), a),
+                stroke: rgbaShade(base, 0.7, Math.min(1, a + 0.22)),
+                sw: 1.1,
+                dep: depth3(ss.v) + 0.05
+              });
+            });
+          }
+        });
+      });
+
+      items.sort(function(a, b) { return a.dep - b.dep; });
+      items.forEach(function(it) {
+        gSel3.appendChild(mkPoly3(it.v, it.fill, it.stroke, it.sw));
+      });
+    };
+
+    var drag3 = null;
+    svg3.addEventListener('mousedown', function(ev) {
+      ev.preventDefault();
+      drag3 = { x: ev.clientX, y: ev.clientY, az: az3, el: el3,
+                px: panX3, py: panY3, pan: ev.button === 2 || ev.shiftKey };
+      svg3.classList.add('drag3');
+    });
+    window.addEventListener('mousemove', function(ev) {
+      if (!drag3) return;
+      var dx = ev.clientX - drag3.x, dy = ev.clientY - drag3.y;
+      if (drag3.pan) { panX3 = drag3.px + dx; panY3 = drag3.py + dy; }
+      else {
+        az3 = drag3.az + dx * 0.008;
+        el3 = Math.max(-1.45, Math.min(1.55, drag3.el + dy * 0.008));
+      }
+      update3d();
+    });
+    window.addEventListener('mouseup', function() { drag3 = null; svg3.classList.remove('drag3'); });
+    svg3.addEventListener('contextmenu', function(ev) { ev.preventDefault(); });
+    svg3.addEventListener('wheel', function(ev) {
+      ev.preventDefault();
+      zoom3 = Math.max(0.1, Math.min(30, zoom3 * (ev.deltaY < 0 ? 1.12 : 1 / 1.12)));
+      update3d();
+    }, { passive: false });
+
+    var presets3 = { iso: [-1.05, 0.42], top: [-1.5708, 1.55], front: [-1.5708, 0.0], side: [0.0, 0.0] };
+    root.querySelectorAll('[data-v3]').forEach(function(b) {
+      b.onclick = function() {
+        var v = b.getAttribute('data-v3');
+        if (v === 'fit') { zoom3 = 1; panX3 = 0; panY3 = 0; }
+        else if (presets3[v]) {
+          az3 = presets3[v][0]; el3 = presets3[v][1];
+          root.querySelectorAll('[data-v3]:not([data-v3="fit"])').forEach(function(o) {
+            o.classList.toggle('active', o === b);
+          });
+        }
+        update3d();
+      };
+    });
+    root.querySelectorAll('[data-m3]').forEach(function(b) {
+      b.onclick = function() {
+        mode3 = b.getAttribute('data-m3');
+        root.querySelectorAll('[data-m3]').forEach(function(o) {
+          o.classList.toggle('active', o === b);
+        });
+        update3d();
+      };
+    });
+  }
+
+  // ---------- 2D / 3D tab switching ----------
+  var pane2d = root.querySelector('.fp-2d-pane');
+  var pane3d = root.querySelector('.fp-3d-pane');
+  root.querySelectorAll('.fp-view-tab').forEach(function(btn) {
+    btn.onclick = function() {
+      root.querySelectorAll('.fp-view-tab').forEach(function(b) { b.classList.remove('active'); });
+      btn.classList.add('active');
+      var is3d = btn.getAttribute('data-view') === '3d';
+      if (pane2d) pane2d.style.display = is3d ? 'none' : '';
+      if (pane3d) pane3d.style.display = is3d ? '' : 'none';
+      if (is3d) update3d();
+    };
+  });
+
   // ---------- init ----------
   // Match the viewBox to the stage's real pixel aspect, then fit the first
   // level. requestAnimationFrame so the layout has settled and clientWidth is
@@ -1750,6 +2047,43 @@ class FloorPlan2D:
 
     # ---- payload / markup -------------------------------------------------- #
 
+    def _build_3d_payload(self) -> dict:
+        """3D JSON payload: centered coords, radius, per-space surfaces."""
+        all_pts: list[list[float]] = []
+        for sp in self.model.spaces:
+            for surf in sp.surfaces_3d:
+                all_pts.extend(surf["v"])
+                for ss in surf["s"]:
+                    all_pts.extend(ss["v"])
+        if not all_pts:
+            return {"radius": 1.0, "spaces": {}}
+        xs = [p[0] for p in all_pts]
+        ys = [p[1] for p in all_pts]
+        zs = [p[2] for p in all_pts]
+        cx = (min(xs) + max(xs)) / 2
+        cy = (min(ys) + max(ys)) / 2
+        cz = (min(zs) + max(zs)) / 2
+        radius = max(max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs), 1.0) / 2
+
+        def shift(v: list[float]) -> list[float]:
+            return [round(v[0] - cx, 3), round(v[1] - cy, 3), round(v[2] - cz, 3)]
+
+        spaces: dict[str, list] = {}
+        for sp in self.model.spaces:
+            surfs = []
+            for surf in sp.surfaces_3d:
+                subs = [{"t": ss["t"], "v": [shift(p) for p in ss["v"]]}
+                        for ss in surf["s"]]
+                surfs.append({
+                    "t": surf["t"],
+                    "bc": surf.get("bc", ""),
+                    "v": [shift(p) for p in surf["v"]],
+                    "s": subs,
+                })
+            if surfs:
+                spaces[sp.cid] = surfs
+        return {"radius": round(radius, 3), "spaces": spaces}
+
     def _build_payload(self) -> dict:
         """Everything the viewer JS needs, as one synced dict."""
         m = self.model
@@ -1766,6 +2100,7 @@ class FloorPlan2D:
             "editable_props": self._editable_props,
             "levels": list(m.levels),
             "overlays": overlays,
+            "threed": self._build_3d_payload(),
             "palette": _PALETTE,
             "none_color": THEMES[self.theme]["none_color"],
             "width": round((maxx - minx) or 1.0, 3),
@@ -1784,6 +2119,10 @@ class FloorPlan2D:
         return f"""
   <div class="fp-top">
     <span class="fp-title">{_esc(self.title)}<span class="fp-count">{n} space{'s' if n != 1 else ''}</span></span>
+    <div class="fp-view-tabs">
+      <button class="fp-view-tab active" data-view="2d">2D</button>
+      <button class="fp-view-tab" data-view="3d">3D</button>
+    </div>
     <div class="fp-levels">{level_btns}</div>
     <span class="fp-spacer"></span>
     <span class="fp-ctl">Color by
@@ -1815,7 +2154,28 @@ class FloorPlan2D:
       </div>
       <div class="fp-list fp-scroll">{self._space_list()}</div>
     </div>
-    <div class="fp-stage">{svg}</div>
+    <div class="fp-stage">
+      <div class="fp-2d-pane">{svg}</div>
+      <div class="fp-3d-pane" style="display:none">
+        <svg class="fp-3d-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+        <div class="fp-3d-overlay">
+          <span class="fp-3d-views">
+            <button data-m3="wire" class="active">Wireframe</button>
+            <button data-m3="fill">Filled</button>
+          </span>
+          <span class="fp-3d-views">
+            <button data-v3="iso" class="active">Iso</button>
+            <button data-v3="top">Top</button>
+            <button data-v3="front">Front</button>
+            <button data-v3="side">Side</button>
+          </span>
+          <span class="fp-3d-views">
+            <button data-v3="fit">⊡ Fit</button>
+          </span>
+        </div>
+        <div class="fp-3d-hint">Drag · Shift+drag to pan · Scroll to zoom</div>
+      </div>
+    </div>
     <div class="fp-right">
       <div class="fp-sec-head">Properties</div>
       <div class="fp-inspect fp-scroll">
