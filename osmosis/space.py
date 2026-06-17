@@ -31,8 +31,49 @@ class Space(OsmObject):
 
     @property
     def lighting_power_per_floor_area(self) -> float:
-        """Lighting power density (W/m^2)."""
+        """Lighting power density (W/m²)."""
         return self._os_obj.lightingPowerPerFloorArea()
+
+    @lighting_power_per_floor_area.setter
+    def lighting_power_per_floor_area(self, value: float) -> None:
+        """Set lighting power density (W/m²) for this space.
+
+        Delegates to the SDK's ``setLightingPowerPerFloorArea``, which gives the
+        space its own dedicated Lights + LightsDefinition at the requested
+        density. This is per-space: it does not mutate a LightsDefinition that
+        may be shared across spaces (e.g. one inherited from a SpaceType), so
+        setting one space never changes another.
+
+        The new Lights object the SDK creates has no schedule, which makes
+        EnergyPlus fail ("Missing required property 'schedule_name'"). So the
+        existing lighting schedule is carried over — from the space's own lights
+        or its space type's lights — falling back to the model's always-on
+        discrete schedule when there was none.
+        """
+        existing_schedule = self._existing_lights_schedule()
+        if not self._os_obj.setLightingPowerPerFloorArea(float(value)):
+            raise ValueError(
+                f"Could not set lighting power per floor area to {value!r} "
+                f"on space {self.name!r}."
+            )
+        schedule = existing_schedule or self._os_obj.model().alwaysOnDiscreteSchedule()
+        for lights in self._os_obj.lights():
+            if not lights.schedule().is_initialized():
+                lights.setSchedule(schedule)
+
+    def _existing_lights_schedule(self):
+        """The schedule of the space's first scheduled Lights, or its space
+        type's, or None. Used to preserve the schedule when re-setting LPD."""
+        sources = [self._os_obj.lights()]
+        space_type = OsmObject._optional_value(self._os_obj.spaceType())
+        if space_type is not None:
+            sources.append(space_type.lights())
+        for lights_list in sources:
+            for lights in lights_list:
+                sched = lights.schedule()
+                if sched.is_initialized():
+                    return sched.get()
+        return None
 
     @property
     def electric_equipment_power_per_floor_area(self) -> float:

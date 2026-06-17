@@ -17,6 +17,16 @@ class ThermalZone(OsmObject):
         return self._wrap_sdk_result(list(self._os_obj.spaces()))
 
     @property
+    def equipment(self) -> list:
+        """Wrapped zone equipment, in the zone's heating/cooling order.
+
+        Defined explicitly because the base wrapper would otherwise treat the
+        non-plural name ``equipment`` as a single value and return only the
+        first item.
+        """
+        return wrap_collection(self._os_obj.equipment())
+
+    @property
     def thermostat(self):
         """The zone's ThermostatSetpointDualSetpoint, or None when unset."""
         opt = self._os_obj.thermostatSetpointDualSetpoint()

@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from .standards.templates import SpaceTemplate, VentilationTemplate
     from .construction_set import DefaultConstructionSet
     from .infiltration import InfiltrationStandard
+    from .weather_file import WeatherFile
 
 
 class Model(OsmObject):
@@ -364,6 +365,22 @@ class Model(OsmObject):
         return equipment
     
     @property
+    def weather_file(self) -> "WeatherFile | None":
+        """Return the model's WeatherFile, or None if not set."""
+        from .weather_file import WeatherFile
+
+        opt = self._os_obj.weatherFile()
+        if not opt.is_initialized():
+            return None
+        return WeatherFile(opt.get())
+
+    def set_weather_file(self, epw_path: str | Path) -> "WeatherFile":
+        """Set the model's weather file from an EPW path."""
+        from .weather_file import WeatherFile
+
+        return WeatherFile.set_from_epw(self, epw_path)
+
+    @property
     def air_loop(self):
         """Alias for air_loop_hvac for convenience."""
         return self.air_loop_hvac
@@ -628,6 +645,18 @@ class Model(OsmObject):
             show_topology=show_topology,
         )
 
+    def autosize_all_objects(self) -> int:
+        """Set every autosizable field on every model object to Autosize.
+
+        Walks all model objects and calls each ``autosizeX()`` method they
+        expose, so hard-sized capacities and flow rates become autosized.
+        Returns the total number of fields switched to autosize.
+        """
+        count = 0
+        for raw in self._os_obj.modelObjects():
+            count += wrap(raw).autosize_all()
+        return count
+
     def show(self) -> None:
         """Render a "model at a glance" dashboard in a Jupyter notebook.
 
@@ -646,7 +675,11 @@ class Model(OsmObject):
         except ImportError:
             print(dashboard._repr_html_())
 
-    def floor_plan(self, theme: str = "dark") -> None:
+    def floor_plan(
+        self,
+        theme: str = "dark",
+        property_dict: dict[str, list[Any]] | None = None,
+    ) -> None:
         """Render an interactive 2D/3D floor plan in a Jupyter notebook.
 
         Draws the building's spaces as a top-down plan (and an orbitable 3D
@@ -661,16 +694,43 @@ class Model(OsmObject):
         .osm" / "Revert" bar at the top — Update writes them to the live model
         (and the source .osm, when known). Live assignment needs ipywidgets.
 
+        A "PDF Overlay" panel (bottom-right) imports a scanned drawing per
+        level and lets you align it (opacity, scale, nudge, page) then Lock it.
+        Overlays are stored in an ``overlay/`` folder beside the notebook —
+        the same folder the lighting take-off uses, so alignment is shared.
+        Requires ``anywidget`` (and ``PyMuPDF`` to render the PDF).
+
         Args:
             theme: "dark" (default) or "light".
+            property_dict: Optional ``{property_name: [allowed values]}``. Each
+                named additional Space property gets an editable dropdown in
+                the right-hand inspector, so clicking a space lets you assign
+                one of the allowed values. The choice is written straight back
+                to the space's additional properties, so afterwards
+                ``group_zones_by_additional_space_property(name)`` returns the
+                zones grouped by what you set. Example::
+
+                    rtus = [f"RTU-{i}" for i in range(1, 10)]
+                    model.floor_plan(property_dict={"hvac_system": rtus})
         """
         from .floor_plan import render_floor_plan
         from ._bridge import display_diagram
+
+        # Normalize keys to the same convention the grouping lookup uses, so a
+        # value assigned in the GUI is found by
+        # group_zones_by_additional_space_property(name).
+        normalized_props: dict[str, list[Any]] | None = None
+        if property_dict:
+            normalized_props = {
+                self._normalize_additional_property_name(name): list(values)
+                for name, values in property_dict.items()
+            }
 
         title = (self.name or "Model") + " — Floor Plan"
         plan = render_floor_plan(
             self._os_obj, title=title, theme=theme,
             path=getattr(self, "_path", None),
+            property_dict=normalized_props,
         )
         display_diagram(plan._repr_html_())
 

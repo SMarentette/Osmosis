@@ -29,6 +29,7 @@ from .electric_equipment_definition import ElectricEquipmentDefinition
 from .people import People
 from .lights import Lights
 from .electric_equipment import ElectricEquipment
+from .weather_file import WeatherFile
 from .air_loop import AirLoopHVAC
 from .controller_outdoor_air import ControllerOutdoorAir
 from .air_terminal import AirTerminalSingleDuctVAVReheat

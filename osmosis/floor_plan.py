@@ -1687,12 +1687,24 @@ class FloorPlan2D:
         theme: str = "dark",
         os_model=None,
         path: str | None = None,
+        property_dict: dict[str, list] | None = None,
     ):
         self.model = model
         self.title = title
         self.theme = theme if theme in THEMES else "dark"
         self.os_model = os_model      # raw openstudio.model.Model, for assignment
         self.path = path              # source .osm path, for "Update .osm"
+        # {name: [allowed values]} pre-declared editable additional properties.
+        # Each surfaces under "Color by → Additional Property"; a dedicated
+        # per-space dropdown UI is a planned follow-up (today the right-hand
+        # Assign control already writes additional properties).
+        self.property_dict: dict[str, list[str]] = {}
+        for name, values in (property_dict or {}).items():
+            self.property_dict[name] = [str(v) for v in values]
+        for name in self.property_dict:
+            if name not in model.additional_prop_names:
+                model.additional_prop_names.append(name)
+        model.additional_prop_names.sort()
 
     def _register_store(self, wid: str) -> None:
         """Register this viewer's model + {cid: raw Space} for live assignment."""
@@ -1993,8 +2005,9 @@ class FloorPlan2D:
 
 def render_floor_plan(
     model, title: str = "Floor Plan", theme: str = "dark", path: str | None = None,
+    property_dict: dict[str, list] | None = None,
 ) -> FloorPlan2D:
     return FloorPlan2D(
         extract_floor_plan(model), title=title, theme=theme,
-        os_model=model, path=path,
+        os_model=model, path=path, property_dict=property_dict,
     )
