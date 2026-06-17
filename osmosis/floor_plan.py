@@ -16,82 +16,14 @@ HTML/SVG/JS — no dependencies.
 
 from __future__ import annotations
 
-import builtins
+import base64
 import html
 import json
+import shutil
 import uuid
 from dataclasses import dataclass, field
-
-
-# --------------------------------------------------------------------------- #
-# Live assignment bridge
-# --------------------------------------------------------------------------- #
-# Each rendered viewer registers its model + a {cid: raw Space} map here, keyed
-# by the viewer's element id, so edits coming back from the JS panel can be
-# resolved to live SDK objects. (Mirrors loop_diagram's _EDIT_STORE.)
-_FP_STORE: dict[str, dict] = {}
-
-
-def _osmosis_fp_apply(msg: dict) -> int:
-    """Apply staged Space assignments from the floor-plan panel to the model.
-
-    ``msg`` carries ``viewer_id`` and a ``changes`` list of per-space dicts with
-    any of ``space_type``, ``construction_set``, ``props``. When ``save`` is set
-    and the model's source path is known, the model is also written back to disk.
-    Returns the number of assignments applied. Routed here by ``_bridge``.
-    """
-    import openstudio
-
-    store = _FP_STORE.get(msg.get("viewer_id", ""))
-    if store is None:
-        return 0
-    os_model = store["model"]
-    spaces = store["spaces"]
-    path = store.get("path")
-
-    applied = 0
-    for ch in msg.get("changes", []) or []:
-        sp = spaces.get(ch.get("cid"))
-        if sp is None:
-            continue
-        st_name = ch.get("space_type")
-        if st_name:
-            opt = _safe(lambda: os_model.getSpaceTypeByName(st_name))
-            if opt is not None and opt.is_initialized():
-                if _safe(lambda: sp.setSpaceType(opt.get()), False):
-                    applied += 1
-        cs_name = ch.get("construction_set")
-        if cs_name:
-            opt = _safe(lambda: os_model.getDefaultConstructionSetByName(cs_name))
-            if opt is not None and opt.is_initialized():
-                if _safe(lambda: sp.setDefaultConstructionSet(opt.get()), False):
-                    applied += 1
-        oa_name = ch.get("outdoor_air")
-        if oa_name:
-            opt = _safe(lambda: os_model.getDesignSpecificationOutdoorAirByName(oa_name))
-            if opt is not None and opt.is_initialized():
-                if _safe(lambda: sp.setDesignSpecificationOutdoorAir(opt.get()), False):
-                    applied += 1
-        for key, val in (ch.get("props") or {}).items():
-            ap = _safe(lambda: sp.additionalProperties())
-            if ap is not None and _safe(lambda: ap.setFeature(key, str(val)), False):
-                applied += 1
-
-    if msg.get("save") and path:
-        try:
-            os_model.save(openstudio.toPath(str(path)), True)
-            print(f"osmosis: applied {applied} assignment(s) and saved to {path}")
-        except Exception as exc:  # noqa: BLE001
-            print(f"osmosis: applied {applied} assignment(s) in memory; "
-                  f"save to {path} failed: {exc}")
-    else:
-        tail = "" if path else " (no source path; call model.save(...) to write a file)"
-        print(f"osmosis: applied {applied} assignment(s) to the in-memory model{tail}")
-    return applied
-
-
-# Register globally so the bridge's kernel-side call needs no import.
-builtins._osmosis_fp_apply = _osmosis_fp_apply  # type: ignore[attr-defined]
+from pathlib import Path
+from typing import Any
 
 _PALETTE = [
     "#5B8DEF", "#34C39A", "#F5B83D", "#EE6C6C", "#9B7BF2",
@@ -152,6 +84,118 @@ def _esc(text: str) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# PDF overlay  (shares the ./overlay/ folder + format with epout's
+# LightingTakeoff, so a drawing aligned in one tool shows up in the other)
+# --------------------------------------------------------------------------- #
+
+
+def _notebook_dir() -> Path:
+    """Best-effort: the directory containing the running notebook."""
+    try:
+        from IPython import get_ipython  # type: ignore[import]
+        ip = get_ipython()
+        if ip is not None:
+            # VS Code injects __vsc_ipynb_file__ into the user namespace.
+            nb_path = ip.user_ns.get("__vsc_ipynb_file__")
+            if nb_path:
+                return Path(nb_path).parent
+    except Exception:
+        pass
+    return Path.cwd()
+
+
+def _overlay_dir(base: Path | None = None) -> Path:
+    d = (base or _notebook_dir()) / "overlay"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _overlay_config_path(base: Path | None = None) -> Path:
+    return _overlay_dir(base) / "overlay-config.json"
+
+
+def _read_json(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def _write_json(path: Path, data: dict) -> None:
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def _safe_file_name(value: str) -> str:
+    invalid = set('<>:"/\\|?*')
+    cleaned = "".join("_" if ch in invalid else ch for ch in value).strip()
+    return cleaned or "level"
+
+
+def _normalize_overlay(entry: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": entry.get("id") or ("ov" + uuid.uuid4().hex[:8]),
+        "pdf_file": entry.get("pdf_file", ""),
+        "filename": entry.get("filename", entry.get("pdf_file", "")),
+        "page_index": int(entry.get("page_index", 0)),
+        "dpi": float(entry.get("dpi", 150.0)),
+        "offset_x": float(entry.get("offset_x", 0.0)),
+        "offset_y": float(entry.get("offset_y", 0.0)),
+        # Non-uniform scale + rotation — same transform model as epout's
+        # LightingTakeoff, so a sheet aligned in either tool matches in both.
+        # Legacy single "scale" maps onto both axes.
+        "scale_x": float(entry.get("scale_x", entry.get("scale", 1.0))),
+        "scale_y": float(entry.get("scale_y", entry.get("scale", 1.0))),
+        "rotation": float(entry.get("rotation", 0.0)),
+        "opacity": float(entry.get("opacity", 0.55)),
+        "locked": bool(entry.get("locked", False)),
+    }
+
+
+def _load_overlays(base: Path | None = None) -> dict[str, list[dict[str, Any]]]:
+    """level -> list of overlay entries, migrating the legacy single-dict form."""
+    raw_levels = _read_json(_overlay_config_path(base)).get("levels", {})
+    out: dict[str, list[dict[str, Any]]] = {}
+    for level, value in (raw_levels or {}).items():
+        entries = value if isinstance(value, list) else [value]
+        out[level] = [_normalize_overlay(e) for e in entries if e]
+    return out
+
+
+def _save_overlays(overlays: dict[str, list[dict[str, Any]]], base: Path | None = None) -> None:
+    _write_json(_overlay_config_path(base), {"levels": overlays})
+
+
+def _render_overlay_png_b64(
+    pdf_path: Path, page_index: int, dpi: float
+) -> tuple[str, int, int] | None:
+    """Render one PDF page to a base64 PNG data URI.
+
+    Returns ``(data_uri, page_index, page_count)`` (page_index clamped to a
+    valid page), or ``None`` when PyMuPDF is missing or the PDF can't be read.
+    """
+    try:
+        import fitz  # PyMuPDF
+    except ImportError:
+        return None
+    if not pdf_path.exists():
+        return None
+    try:
+        with fitz.open(pdf_path) as doc:
+            page_count = doc.page_count
+            if page_index < 0 or page_index >= page_count:
+                page_index = 0
+            page = doc.load_page(page_index)
+            pixmap = page.get_pixmap(dpi=max(int(round(dpi)), 1), alpha=False)
+            png = pixmap.tobytes("png")
+    except Exception:
+        return None
+    uri = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+    return uri, page_index, page_count
+
+
+# --------------------------------------------------------------------------- #
 # Extraction
 # --------------------------------------------------------------------------- #
 
@@ -168,11 +212,12 @@ class SpaceShape:
     heating_plant: str = ""
     cooling_plant: str = ""
     construction_set: str = ""
-    outdoor_air: str = ""
     additional_props: dict = field(default_factory=dict)
-    surfaces_3d: list = field(default_factory=list)
-    # Each entry: {"t": surface_type_str, "v": [[x,y,z],...], "s": [{"t": ss_type, "v": [[x,y,z],...]}]}
-    raw: object = None                    # the SDK Space, for live assignment
+    # 3D world-space surfaces (walls/roof/floor + sub-surfaces) for the 3D view.
+    surfaces_3d: list = field(default_factory=list, repr=False, compare=False)
+    # Raw openstudio Space, kept for writing GUI-assigned properties back to the
+    # model. Excluded from repr/compare; never serialized into the JS payload.
+    raw: Any = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -181,11 +226,6 @@ class FloorPlanModel:
     spaces: list[SpaceShape]
     space_types: list[str]                # distinct, for the legend/colors
     additional_prop_names: list[str] = field(default_factory=list)
-    # Every assignable target in the model (not just those currently used),
-    # for the Properties-panel assign dropdowns.
-    all_space_types: list[str] = field(default_factory=list)
-    all_construction_sets: list[str] = field(default_factory=list)
-    all_outdoor_air: list[str] = field(default_factory=list)
 
 
 def _safe(fn, default=None):
@@ -219,6 +259,38 @@ def _space_floor_polygons(space) -> tuple[list[list[tuple[float, float]]], float
         if len(ring) >= 3:
             polygons.append(ring)
     return polygons, (min(zs) if zs else 0.0)
+
+
+def _space_surfaces_3d(space) -> list[dict]:
+    """Return all surfaces with 3D world-space vertices and their sub-surfaces."""
+    transform = _safe(lambda: space.transformation())
+    result = []
+    for surface in _safe(lambda: list(space.surfaces()), []) or []:
+        stype = (_safe(lambda: surface.surfaceType(), "") or "").strip().lower()
+        bc = (_safe(lambda: surface.outsideBoundaryCondition(), "") or "").strip().lower()
+        verts = _safe(lambda: surface.vertices(), []) or []
+        if transform is not None:
+            verts = _safe(lambda: transform * verts, verts) or verts
+        pts = [
+            [round(float(v.x()), 3), round(float(v.y()), 3), round(float(v.z()), 3)]
+            for v in verts
+        ]
+        if len(pts) < 3:
+            continue
+        subs = []
+        for ss in _safe(lambda: list(surface.subSurfaces()), []) or []:
+            sv = _safe(lambda: ss.vertices(), []) or []
+            if transform is not None:
+                sv = _safe(lambda: transform * sv, sv) or sv
+            ss_pts = [
+                [round(float(v.x()), 3), round(float(v.y()), 3), round(float(v.z()), 3)]
+                for v in sv
+            ]
+            ss_type = (_safe(lambda: ss.subSurfaceType(), "") or "").strip().lower()
+            if len(ss_pts) >= 3:
+                subs.append({"t": ss_type, "v": ss_pts})
+        result.append({"t": stype, "bc": bc, "v": pts, "s": subs})
+    return result
 
 
 def _zone_plants(zone) -> tuple[str, str]:
@@ -285,11 +357,6 @@ def _space_construction_set_name(space) -> str:
     return (cs.nameString().strip() if cs is not None else "") or ""
 
 
-def _space_outdoor_air_name(space) -> str:
-    oa = _opt(_safe(lambda: space.designSpecificationOutdoorAir()))
-    return (oa.nameString().strip() if oa is not None else "") or ""
-
-
 def _space_additional_props(space) -> dict[str, str]:
     ap = _safe(lambda: space.additionalProperties())
     if ap is None:
@@ -302,38 +369,6 @@ def _space_additional_props(space) -> dict[str, str]:
                 props[feat_name] = str(_safe(lambda: val.get(), ""))
                 break
     return props
-
-
-def _space_surfaces_3d(space) -> list[dict]:
-    """Return all surfaces with 3D world-space vertices and their sub-surfaces."""
-    transform = _safe(lambda: space.transformation())
-    result = []
-    for surface in _safe(lambda: list(space.surfaces()), []) or []:
-        stype = (_safe(lambda: surface.surfaceType(), "") or "").strip().lower()
-        bc = (_safe(lambda: surface.outsideBoundaryCondition(), "") or "").strip().lower()
-        verts = _safe(lambda: surface.vertices(), []) or []
-        if transform is not None:
-            verts = _safe(lambda: transform * verts, verts) or verts
-        pts = [
-            [round(float(v.x()), 3), round(float(v.y()), 3), round(float(v.z()), 3)]
-            for v in verts
-        ]
-        if len(pts) < 3:
-            continue
-        subs = []
-        for ss in _safe(lambda: list(surface.subSurfaces()), []) or []:
-            sv = _safe(lambda: ss.vertices(), []) or []
-            if transform is not None:
-                sv = _safe(lambda: transform * sv, sv) or sv
-            ss_pts = [
-                [round(float(v.x()), 3), round(float(v.y()), 3), round(float(v.z()), 3)]
-                for v in sv
-            ]
-            ss_type = (_safe(lambda: ss.subSurfaceType(), "") or "").strip().lower()
-            if len(ss_pts) >= 3:
-                subs.append({"t": ss_type, "v": ss_pts})
-        result.append({"t": stype, "bc": bc, "v": pts, "s": subs})
-    return result
 
 
 def extract_floor_plan(model) -> FloorPlanModel:
@@ -363,7 +398,6 @@ def extract_floor_plan(model) -> FloorPlanModel:
 
         heating, cooling = _zone_plants(zone_raw)
         cs_name = _space_construction_set_name(space)
-        oa_name = _space_outdoor_air_name(space)
         add_props = _space_additional_props(space)
 
         for pname in add_props:
@@ -381,30 +415,10 @@ def extract_floor_plan(model) -> FloorPlanModel:
             heating_plant=heating,
             cooling_plant=cooling,
             construction_set=cs_name,
-            outdoor_air=oa_name,
             additional_props=add_props,
             surfaces_3d=_space_surfaces_3d(space),
             raw=space,
         ))
-
-    # Every SpaceType / DefaultConstructionSet in the model — assignment targets.
-    all_space_types = sorted(
-        (st.nameString().strip() for st in _safe(lambda: list(model.getSpaceTypes()), []) or []
-         if st.nameString().strip()),
-        key=str.lower,
-    )
-    all_construction_sets = sorted(
-        (cs.nameString().strip()
-         for cs in _safe(lambda: list(model.getDefaultConstructionSets()), []) or []
-         if cs.nameString().strip()),
-        key=str.lower,
-    )
-    all_outdoor_air = sorted(
-        (oa.nameString().strip()
-         for oa in _safe(lambda: list(model.getDesignSpecificationOutdoorAirs()), []) or []
-         if oa.nameString().strip()),
-        key=str.lower,
-    )
 
     levels = sorted(level_z, key=lambda name: (level_z[name], name))
     return FloorPlanModel(
@@ -412,9 +426,6 @@ def extract_floor_plan(model) -> FloorPlanModel:
         spaces=spaces,
         space_types=sorted(type_order),
         additional_prop_names=sorted(all_prop_names),
-        all_space_types=all_space_types,
-        all_construction_sets=all_construction_sets,
-        all_outdoor_air=all_outdoor_air,
     )
 
 
@@ -510,6 +521,15 @@ _CSS = """
 #{wid} .fp-search::placeholder {{ color: {faint}; }}
 #{wid} .fp-search:focus {{ border-color: {accent}; background-color: {panel};
   box-shadow: 0 0 0 3px {accent_soft}; }}
+#{wid} .fp-bulkbar {{ display: flex; align-items: center; gap: 6px; margin-top: 7px; }}
+#{wid} .fp-bulkbar button {{ cursor: pointer; border: 1px solid {accent_border};
+  background: {accent_soft}; color: {accent}; border-radius: 8px;
+  padding: 4px 9px; font-size: 11.5px; font-weight: 600; white-space: nowrap; }}
+#{wid} .fp-bulkbar button:hover {{ border-color: {accent}; }}
+#{wid} .fp-bulkbar .fp-selclear {{ background: {chip_bg}; color: {muted};
+  border-color: {border2}; }}
+#{wid} .fp-selcount {{ font-size: 11px; color: {faint}; margin-left: auto;
+  white-space: nowrap; }}
 #{wid} .fp-list {{ flex: 1 1 auto; overflow-y: auto; padding: 0 8px 8px; }}
 #{wid} .fp-lvl-head {{ position: sticky; top: 0; z-index: 2; background: {panel};
   font-size: 10.5px; font-weight: 700; letter-spacing: .08em;
@@ -536,38 +556,48 @@ _CSS = """
 #{wid} .fp-noresults {{ color: {faint}; font-size: 12px; text-align: center;
   padding: 18px 8px; display: none; }}
 
-/* ---- list-mode toggle (Spaces | Space Types) ---- */
-#{wid} .fp-listmode {{ display: flex; gap: 2px; margin: 10px 12px 0;
-  background: {chip_bg}; border: 1px solid {border2}; border-radius: 9px;
-  padding: 3px; }}
-#{wid} .fp-lm-btn {{ flex: 1 1 auto; cursor: pointer; border: none;
-  border-radius: 7px; padding: 5px 8px; background: transparent; color: {muted};
-  font-weight: 600; font-size: 12px; transition: all .12s; }}
-#{wid} .fp-lm-btn:hover {{ color: {text}; }}
-#{wid} .fp-lm-btn.active {{ background: {chip_active}; color: {accent};
-  box-shadow: 0 1px 3px {shadow}; }}
-#{wid} .fp-typelist {{ flex: 1 1 auto; overflow-y: auto; padding: 0 8px 8px; }}
-#{wid} .fp-trow.active {{ background: {accent_soft};
-  box-shadow: inset 0 0 0 1px {accent_border}; }}
-#{wid} .fp-trow.active .nm {{ color: {accent_strong}; }}
-
 /* ---- stage ---- */
 #{wid} .fp-stage {{ position: relative; flex: 1 1 auto; min-width: 0;
   background: {stage}; overflow: hidden; }}
 #{wid} svg.fp-svg {{ display: block; width: 100%; height: 100%; cursor: grab;
   touch-action: none; }}
 #{wid} svg.fp-svg.grabbing {{ cursor: grabbing; }}
+/* ---- view tabs (2D / 3D) ---- */
+#{wid} .fp-view-tabs {{ display: flex; gap: 2px; background: {chip_bg};
+  border: 1px solid {border2}; border-radius: 9px; padding: 3px; }}
+#{wid} .fp-view-tab {{ cursor: pointer; border: none; border-radius: 7px;
+  padding: 4px 14px; background: transparent; color: {muted}; font-weight: 700;
+  font-size: 12.5px; transition: all .12s; }}
+#{wid} .fp-view-tab:hover {{ color: {text}; }}
+#{wid} .fp-view-tab.active {{ background: {chip_active}; color: {accent};
+  box-shadow: 0 1px 3px {shadow}; }}
+/* ---- 2D / 3D panes ---- */
+#{wid} .fp-2d-pane, #{wid} .fp-3d-pane {{ position: absolute; inset: 0; overflow: hidden; }}
+#{wid} svg.fp-3d-svg {{ display: block; width: 100%; height: 100%;
+  cursor: grab; touch-action: none; }}
+#{wid} svg.fp-3d-svg.drag3 {{ cursor: grabbing; }}
+#{wid} .fp-3d-overlay {{ position: absolute; bottom: 10px; right: 10px;
+  display: flex; flex-direction: column; align-items: flex-end; gap: 6px;
+  pointer-events: none; }}
+#{wid} .fp-3d-overlay > * {{ pointer-events: auto; }}
+#{wid} .fp-3d-views {{ display: inline-flex; background: {chip_bg};
+  border: 1px solid {border2}; border-radius: 8px; padding: 2px; gap: 2px; }}
+#{wid} .fp-3d-views button {{ cursor: pointer; border: none; border-radius: 6px;
+  padding: 4px 11px; background: transparent; font: inherit; font-size: 12px;
+  font-weight: 600; color: {muted}; transition: all .12s; }}
+#{wid} .fp-3d-views button:hover {{ color: {text}; }}
+#{wid} .fp-3d-views button.active {{ background: {chip_active}; color: {accent};
+  box-shadow: 0 1px 2px {shadow}; }}
+#{wid} .fp-3d-hint {{ position: absolute; bottom: 10px; left: 50%;
+  transform: translateX(-50%); font-size: 11px; color: {muted};
+  pointer-events: none; white-space: nowrap; opacity: 0.55; }}
 #{wid} .sp {{ stroke: {sp_stroke}; stroke-width: 1.1;
   vector-effect: non-scaling-stroke; cursor: pointer; fill-opacity: .88;
   transition: fill-opacity .12s; }}
 #{wid} .sp:hover {{ fill-opacity: 1; stroke: {accent}; stroke-width: 2; }}
-#{wid} .sp.sel {{ stroke: {accent_strong}; stroke-width: 3.4; fill-opacity: 1;
-  filter: drop-shadow(0 0 10px {sel_glow}) drop-shadow(0 0 3px {sel_glow}); }}
-/* When anything is selected, fade the rest so the selection pops. */
-#{wid}.fp-has-sel .sp:not(.sel) {{ fill-opacity: .20; stroke-opacity: .35; }}
-#{wid}.fp-has-sel .sp:not(.sel):hover {{ fill-opacity: 1; stroke-opacity: 1; }}
+#{wid} .sp.sel {{ stroke: {accent}; stroke-width: 2.6; fill-opacity: 1;
+  filter: drop-shadow(0 0 6px {sel_glow}); }}
 #{wid} .sp.dim {{ fill-opacity: .10; stroke-opacity: .25; }}
-#{wid} .sp.sel.dim {{ fill-opacity: 1; stroke-opacity: 1; }}
 #{wid} .sp.off {{ display: none; }}
 #{wid} .sp-lbl {{ fill: {lbl_fill}; pointer-events: none; text-anchor: middle;
   paint-order: stroke; stroke: {lbl_stroke}; stroke-width: 3px;
@@ -592,6 +622,20 @@ _CSS = """
 #{wid} .fp-kv .k {{ color: {muted}; flex: none; }}
 #{wid} .fp-kv .v {{ font-weight: 600; color: {text2}; text-align: right;
   word-break: break-word; min-width: 0; }}
+#{wid} .fp-edit-head {{ font-size: 10.5px; font-weight: 700; letter-spacing: .08em;
+  text-transform: uppercase; color: {faint}; margin: 11px 0 3px; }}
+#{wid} .fp-kv-edit {{ align-items: center; }}
+#{wid} .fp-kv-edit select {{ border: 1px solid {border2}; border-radius: 7px;
+  padding: 4px 7px; background: {input_bg}; color: {text}; cursor: pointer;
+  font-size: 12px; max-width: 60%; }}
+#{wid} .fp-kv-edit select:hover {{ border-color: {accent_border}; }}
+#{wid} .fp-kv-edit select:focus {{ border-color: {accent}; outline: none;
+  box-shadow: 0 0 0 3px {accent_soft}; }}
+#{wid} .fp-sel-list {{ display: flex; flex-direction: column; gap: 1px; }}
+#{wid} .fp-sel-item {{ font-size: 11.5px; color: {text2}; padding: 2px 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  border-bottom: 1px solid {border}; }}
+#{wid} .fp-sel-item.muted {{ color: {faint}; border-bottom: none; }}
 #{wid} .fp-legend-sec {{ flex: 1 1 45%; min-height: 0; display: flex;
   flex-direction: column; border-top: 1px solid {border}; }}
 #{wid} .fp-legend-body {{ flex: 1 1 auto; min-height: 0; overflow-y: auto;
@@ -605,110 +649,80 @@ _CSS = """
 #{wid} .lg-item .nm {{ overflow: hidden; text-overflow: ellipsis;
   white-space: nowrap; }}
 
+/* ---- PDF overlay panel (right side, below legend) ---- */
+#{wid} .fp-ov-sec {{ flex: none; border-top: 1px solid {border};
+  display: flex; flex-direction: column; max-height: 46%; }}
+#{wid} .fp-ov-sec.fp-collapsed {{ max-height: none; }}
+#{wid} .fp-ov-head {{ cursor: pointer; user-select: none; }}
+#{wid} .fp-ov-head:hover {{ color: {accent}; }}
+#{wid} .fp-ov-caret {{ display: inline-block; transition: transform .12s; font-size: 9px;
+  color: {faint}; }}
+#{wid} .fp-ov-sec:not(.fp-collapsed) .fp-ov-caret {{ transform: rotate(90deg); }}
+#{wid} .fp-ov-sec.fp-collapsed .fp-ov-body {{ display: none; }}
+#{wid} .fp-ov-body {{ overflow-y: auto; padding: 0 12px 12px; }}
+#{wid} .fp-ov-level {{ color: {accent}; font-weight: 600; text-transform: none;
+  letter-spacing: 0; }}
+#{wid} .fp-ov-upload {{ display: flex; gap: 6px; align-items: center; margin-bottom: 7px; }}
+#{wid} .fp-ov-page-lbl {{ font-size: 11px; color: {muted}; white-space: nowrap; }}
+#{wid} .fp-ov-page-in {{ width: 42px; background: {input_bg}; color: {text};
+  border: 1px solid {border2}; border-radius: 6px; padding: 4px 5px; font-size: 12px; }}
+#{wid} .fp-ov-add {{ flex: 1; cursor: pointer; border: 1px solid {accent_border};
+  background: {accent_soft}; color: {accent}; border-radius: 8px; padding: 5px 8px;
+  font-size: 12px; font-weight: 600; }}
+#{wid} .fp-ov-add:hover {{ border-color: {accent}; }}
+#{wid} .fp-ov-status {{ font-size: 11px; color: {muted}; margin-bottom: 7px; }}
+#{wid} .fp-ov-status.loaded {{ color: {accent}; }}
+#{wid} .fp-ov-item {{ display: flex; align-items: center; gap: 6px; padding: 5px 7px;
+  border: 1px solid {border2}; border-radius: 8px; margin-bottom: 5px; cursor: pointer;
+  font-size: 11.5px; }}
+#{wid} .fp-ov-item.sel {{ border-color: {accent}; box-shadow: inset 0 0 0 1px {accent_border};
+  background: {accent_soft}; }}
+#{wid} .fp-ov-item .nm {{ flex: 1; min-width: 0; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; color: {text2}; }}
+#{wid} .fp-ov-item .pg {{ color: {muted}; }}
+#{wid} .fp-ov-item .lk {{ color: {faint}; }}
+#{wid} .fp-ov-item .rm {{ cursor: pointer; border: none; background: transparent;
+  color: {faint}; font-size: 13px; padding: 0 2px; }}
+#{wid} .fp-ov-item .rm:hover {{ color: #e0556b; }}
+#{wid} .fp-ov-align {{ border: 1px solid {border}; border-radius: 9px; padding: 8px 9px;
+  margin-top: 4px; }}
+#{wid} .fp-ov-editbar {{ display: flex; align-items: center; gap: 7px; margin-bottom: 6px; }}
+#{wid} .fp-ov-lock {{ cursor: pointer; border: 1px solid {border2}; background: {chip_bg};
+  color: {text}; border-radius: 8px; padding: 4px 11px; font-size: 12px; font-weight: 600; }}
+#{wid} .fp-ov-lock.editing {{ border-color: {accent}; background: {accent_soft}; color: {accent}; }}
+#{wid} .fp-ov-lockstate {{ font-size: 11px; color: {muted}; }}
+#{wid} .fp-ov-edit label {{ display: block; font-size: 11px; color: {muted}; margin: 7px 0 3px; }}
+#{wid} .fp-ov-edit input[type=range] {{ width: 100%; accent-color: {accent}; }}
+#{wid} .fp-ov-pagebar {{ font-size: 11px; color: {muted}; display: flex; align-items: center;
+  gap: 5px; margin: 7px 0 2px; }}
+#{wid} .fp-ov-pagebar button {{ cursor: pointer; border: 1px solid {border2}; background: {chip_bg};
+  color: {text}; border-radius: 6px; padding: 1px 8px; }}
+#{wid} .fp-ov-pagenum {{ width: 40px; background: {input_bg}; color: {text};
+  border: 1px solid {border2}; border-radius: 6px; padding: 2px 4px; font-size: 11px;
+  text-align: center; }}
+#{wid} .fp-ov-rotate, #{wid} .fp-ov-nudge {{ font-size: 11px; color: {muted}; margin-top: 7px; }}
+#{wid} .fp-ov-rotate button, #{wid} .fp-ov-nudge button {{ cursor: pointer;
+  border: 1px solid {border2}; background: {chip_bg}; color: {text};
+  border-radius: 6px; padding: 2px 7px; margin: 2px 2px 0 0; }}
+#{wid} .fp-ov-rotate button:hover, #{wid} .fp-ov-nudge button:hover {{ border-color: {accent}; color: {accent}; }}
+#{wid} .fp-ov-hint {{ font-size: 10.5px; color: {faint}; margin-top: 9px; }}
+#{wid} .fp-ov-hint code {{ background: {hover}; padding: 1px 4px; border-radius: 3px; }}
+#{wid} image.fp-ov-img {{ pointer-events: none; }}
+
 /* ---- empty state ---- */
 #{wid} .fp-empty {{ padding: 40px; color: {muted}; text-align: center; }}
-
-/* ---- save bar (shown only when assignments are pending) ---- */
-#{wid} .fp-savebar {{ display: none; align-items: center; gap: 8px; }}
-#{wid} .fp-savebar.show {{ display: inline-flex; }}
-#{wid} .fp-pending {{ font-size: 11.5px; font-weight: 600; color: {accent};
-  background: {accent_soft}; border: 1px solid {accent_border};
-  border-radius: 999px; padding: 1px 9px; }}
-#{wid} .fp-save-btn {{ cursor: pointer; border: 1px solid {accent};
-  border-radius: 8px; padding: 5px 12px; background: {accent};
-  color: #ffffff; font-weight: 700; font-size: 12.5px; transition: all .12s; }}
-#{wid} .fp-save-btn:hover {{ background: {accent_strong}; border-color: {accent_strong}; }}
-#{wid} .fp-revert-btn {{ cursor: pointer; border: 1px solid {border2};
-  border-radius: 8px; padding: 5px 11px; background: {chip_bg}; color: {muted};
-  font-weight: 600; font-size: 12.5px; transition: all .12s; }}
-#{wid} .fp-revert-btn:hover {{ color: {text}; border-color: {accent_border}; }}
-
-/* ---- assign panel ---- */
-#{wid} .fp-assign-sec {{ flex: none; border-top: 1px solid {border};
-  background: {panel2}; }}
-#{wid} .fp-assign-body {{ display: flex; flex-direction: column; gap: 7px;
-  padding: 2px 14px 12px; }}
-#{wid} .fp-assign-select, #{wid} .fp-assign-input {{ width: 100%;
-  border: 1px solid {border2}; border-radius: 8px; padding: 6px 9px;
-  background: {input_bg}; color: {text}; font-size: 12.5px; outline: none; }}
-#{wid} .fp-assign-select:hover, #{wid} .fp-assign-input:focus {{
-  border-color: {accent_border}; }}
-#{wid} .fp-assign-btn {{ cursor: pointer; border: 1px solid {accent_border};
-  border-radius: 8px; padding: 7px 10px; background: {accent_soft};
-  color: {accent_strong}; font-weight: 650; font-size: 12.5px; transition: all .12s; }}
-#{wid} .fp-assign-btn:not(:disabled):hover {{ background: {accent};
-  border-color: {accent}; color: #ffffff; }}
-#{wid} .fp-assign-btn:disabled {{ opacity: .45; cursor: default; }}
-
-/* ---- view tab (2D / 3D) ---- */
-#{wid} .fp-view-tabs {{ display: flex; gap: 2px; background: {chip_bg};
-  border: 1px solid {border2}; border-radius: 9px; padding: 3px; }}
-#{wid} .fp-view-tab {{ cursor: pointer; border: none; border-radius: 7px;
-  padding: 4px 14px; background: transparent; color: {muted}; font-weight: 700;
-  font-size: 12.5px; letter-spacing: .01em; transition: all .12s; }}
-#{wid} .fp-view-tab:hover {{ color: {text}; }}
-#{wid} .fp-view-tab.active {{ background: {chip_active}; color: {accent};
-  box-shadow: 0 1px 3px {shadow}; }}
-
-/* ---- pane toggle ---- */
-#{wid} .fp-2d-pane, #{wid} .fp-3d-pane {{ position: absolute; inset: 0; overflow: hidden; }}
-
-/* ---- 3D canvas ---- */
-#{wid} svg.fp-3d-svg {{ display: block; width: 100%; height: 100%;
-  cursor: grab; touch-action: none; }}
-#{wid} svg.fp-3d-svg.drag3 {{ cursor: grabbing; }}
-#{wid} .fp-3d-overlay {{ position: absolute; bottom: 10px; right: 10px;
-  display: flex; flex-direction: column; align-items: flex-end; gap: 6px;
-  pointer-events: none; }}
-#{wid} .fp-3d-overlay > * {{ pointer-events: auto; }}
-#{wid} .fp-3d-views {{ display: inline-flex; background: {chip_bg};
-  border: 1px solid {border2}; border-radius: 8px; padding: 2px; gap: 2px; }}
-#{wid} .fp-3d-views button {{ cursor: pointer; border: none; border-radius: 6px;
-  padding: 4px 11px; background: transparent; font: inherit; font-size: 12px;
-  font-weight: 600; color: {muted}; transition: all .12s; }}
-#{wid} .fp-3d-views button:hover {{ color: {text}; }}
-#{wid} .fp-3d-views button.active {{ background: {chip_active}; color: {accent};
-  box-shadow: 0 1px 2px {shadow}; }}
-#{wid} .fp-3d-hint {{ position: absolute; bottom: 10px; left: 50%;
-  transform: translateX(-50%); font-size: 11px; color: {muted};
-  pointer-events: none; white-space: nowrap; opacity: 0.55; }}
-
-/* ---- copy-code button ---- */
-#{wid} .fp-copy-btn {{ cursor: pointer; border: 1px solid {border2};
-  border-radius: 8px; padding: 4px 10px; background: {chip_bg};
-  color: {muted}; font: 600 12px/1 "Segoe UI", Arial, monospace;
-  transition: all .12s; white-space: nowrap; }}
-#{wid} .fp-copy-btn:not(:disabled):hover {{ border-color: {accent_border};
-  color: {accent}; background: {accent_soft}; }}
-#{wid} .fp-copy-btn:disabled {{ opacity: .35; cursor: default; }}
-#{wid} .fp-selectall-btn {{ cursor: pointer; border: 1px solid {border2};
-  border-radius: 8px; padding: 4px 11px; background: {chip_bg}; color: {muted};
-  font: 600 12px/1 "Segoe UI", Arial, sans-serif; white-space: nowrap;
-  transition: all .12s; }}
-#{wid} .fp-selectall-btn:hover {{ border-color: {accent_border};
-  color: {accent}; background: {accent_soft}; }}
-#{wid} .fp-sel-badge {{ font-size: 11.5px; color: {accent}; font-weight: 600;
-  background: {accent_soft}; border: 1px solid {accent_border};
-  border-radius: 999px; padding: 1px 8px; white-space: nowrap;
-  display: none; }}
-#{wid} .fp-sel-badge.show {{ display: inline; }}
-
-/* ---- copied toast ---- */
-#{wid} .fp-toast {{ position: absolute; bottom: 12px; left: 50%;
-  transform: translateX(-50%) translateY(8px); background: {panel};
-  border: 1px solid {accent_border}; border-radius: 8px; padding: 5px 14px;
-  font-size: 12px; color: {accent}; font-weight: 600; pointer-events: none;
-  opacity: 0; transition: opacity .18s, transform .18s; white-space: nowrap;
-  box-shadow: 0 4px 16px {shadow}; }}
-#{wid} .fp-toast.show {{ opacity: 1; transform: translateX(-50%) translateY(0); }}
 """
 
-_JS = r"""
-(function() {{
-  var root = document.getElementById("{wid}");
-  if (!root) return;
-  var data = JSON.parse(root.querySelector('script.fp-data').textContent);
-  var meta = JSON.parse(root.querySelector('script.fp-meta').textContent);
+_ESM = r"""
+function render({ model, el }) {
+  var root = el;
+  root.id = model.get("wid");          // CSS is scoped to this id
+  root.innerHTML = model.get("inner_html");
+  var P = model.get("payload");
+  var data = P.info;
+  var meta = { additional_prop_names: P.additional_prop_names };
+  var editableProps = P.editable_props || {};   // {name: [allowed values]}
+  var W = P.width, H = P.height;
   var stage = root.querySelector('.fp-stage');
   var svg = root.querySelector('svg.fp-svg');
   var vp = root.querySelector('.fp-vp');
@@ -716,95 +730,215 @@ _JS = r"""
   var legendTitle = root.querySelector('.fp-legend-title');
   var legendBody = root.querySelector('.fp-legend-body');
   var listEl = root.querySelector('.fp-list');
-  var PALETTE = {palette_json};
-  var NONE_COLOR = "{none_color}";
-  var selSet = new Set(), lastCid = null, update3d;
-  var colorMap = {{}};
+  var ovLayer = root.querySelector('.fp-ov-layer');
+  var PALETTE = P.palette;
+  var NONE_COLOR = P.none_color;
+  var selected = new Set();   // multi-select: every selected space cid
+  var primaryCid = null;      // last-clicked cid (drives single-space inspector)
+  var colorMap = {};
   var cbKey = 'type', cbProp = '';
-  var hiddenVals = {{}};
+  var hiddenVals = {};
+  var update3d = function() {};   // reassigned by the 3D view block (if present)
 
-  function esc(s) {{ var d = document.createElement('div'); d.textContent = s; return d.innerHTML; }}
+  // ---------- PDF overlays (per level) ----------
+  var overlays = {};
+  Object.keys(P.overlays || {}).forEach(function(lv) {
+    var v = P.overlays[lv];
+    overlays[lv] = Array.isArray(v) ? v : (v ? [v] : []);
+  });
+  var selectedOverlayId = null;
+  function sendToKernel(obj) { model.send(obj); return true; }
+  function curOvList() { var lv = currentLevel(); if (!overlays[lv]) overlays[lv] = []; return overlays[lv]; }
+  function selectedOv() {
+    var list = curOvList();
+    for (var i = 0; i < list.length; i++) if (list[i].id === selectedOverlayId) return list[i];
+    return null;
+  }
+  function renderOverlays() {
+    if (!ovLayer) return;
+    ovLayer.innerHTML = '';
+    var NS = 'http://www.w3.org/2000/svg';
+    (overlays[currentLevel()] || []).forEach(function(ov) {
+      if (!ov.uri) return;
+      // Identical transform to epout's LightingTakeoff so a sheet aligned in
+      // either tool renders in the same place: non-uniform scale, then rotate
+      // about the image centre.
+      var sx = ov.scale_x || ov.scale || 1;
+      var sy = ov.scale_y || ov.scale || 1;
+      var rot = ov.rotation || 0;
+      var imgW = W * sx, imgH = H * sy;
+      var g = document.createElementNS(NS, 'g');
+      g.setAttribute('transform',
+        'translate(' + ov.offset_x + ',' + ov.offset_y + ') ' +
+        'translate(' + (imgW / 2) + ',' + (imgH / 2) + ') ' +
+        'rotate(' + rot + ') ' +
+        'translate(' + (-imgW / 2) + ',' + (-imgH / 2) + ')');
+      var img = document.createElementNS(NS, 'image');
+      img.setAttribute('class', 'fp-ov-img');
+      img.setAttributeNS('http://www.w3.org/1999/xlink', 'href', ov.uri);
+      img.setAttribute('href', ov.uri);
+      img.setAttribute('x', 0); img.setAttribute('y', 0);
+      img.setAttribute('width', imgW); img.setAttribute('height', imgH);
+      img.setAttribute('opacity', ov.opacity);
+      img.setAttribute('preserveAspectRatio', 'none');
+      g.appendChild(img);
+      ovLayer.appendChild(g);
+    });
+  }
+  function persistOverlays() {
+    var out = {};
+    Object.keys(overlays).forEach(function(lv) {
+      out[lv] = (overlays[lv] || []).map(function(o) {
+        return { id: o.id, offset_x: o.offset_x, offset_y: o.offset_y,
+                 scale_x: (o.scale_x || o.scale || 1), scale_y: (o.scale_y || o.scale || 1),
+                 rotation: (o.rotation || 0), opacity: o.opacity, locked: !!o.locked };
+      });
+    });
+    sendToKernel({ kind: 'fp_overlay_save', overlays: out });
+  }
+
+  function esc(s) { var d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
 
   // ---------- camera ----------
   // The viewBox is sized to the stage's pixel aspect at init, so fitting the
   // level's content leaves no letterbox dead space. Geometry stays in building
   // coords inside the vp group; the camera is the vp transform.
   var scale = 1, tx = 0, ty = 0;
-  function apply() {{ vp.setAttribute('transform', 'translate(' + tx + ' ' + ty + ') scale(' + scale + ')'); }}
-  function vbSize() {{
+  function apply() { vp.setAttribute('transform', 'translate(' + tx + ' ' + ty + ') scale(' + scale + ')'); }
+  function vbSize() {
     var vb = svg.viewBox.baseVal;
-    return {{ w: vb.width, h: vb.height }};
-  }}
-  function toSvg(evt) {{
+    return { w: vb.width, h: vb.height };
+  }
+  function toSvg(evt) {
     var p = svg.createSVGPoint(); p.x = evt.clientX; p.y = evt.clientY;
     return p.matrixTransform(svg.getScreenCTM().inverse());
-  }}
-  function zoomAt(factor, sx, sy) {{
+  }
+  function zoomAt(factor, sx, sy) {
     var X = (sx - tx) / scale, Y = (sy - ty) / scale;
     scale = Math.max(0.05, Math.min(500, scale * factor));
     tx = sx - scale * X; ty = sy - scale * Y; apply();
-  }}
-  function animateTo(s1, tx1, ty1, ms) {{
+  }
+  function animateTo(s1, tx1, ty1, ms) {
     var s0 = scale, tx0 = tx, ty0 = ty, t0 = performance.now();
-    function step(t) {{
+    function step(t) {
       var k = Math.min(1, (t - t0) / ms);
       var e = 1 - Math.pow(1 - k, 3);
       scale = s0 + (s1 - s0) * e; tx = tx0 + (tx1 - tx0) * e; ty = ty0 + (ty1 - ty0) * e;
       apply();
       if (k < 1) requestAnimationFrame(step);
-    }}
+    }
     requestAnimationFrame(step);
-  }}
-  function focusBox(bx, by, bw, bh, frac, animate) {{
+  }
+  function focusBox(bx, by, bw, bh, frac, animate) {
     var vb = vbSize();
     var s = Math.min(vb.w / Math.max(bw, 0.01), vb.h / Math.max(bh, 0.01)) * frac;
     s = Math.max(0.05, Math.min(500, s));
     var tx1 = vb.w / 2 - s * (bx + bw / 2);
     var ty1 = vb.h / 2 - s * (by + bh / 2);
     if (animate) animateTo(s, tx1, ty1, 260);
-    else {{ scale = s; tx = tx1; ty = ty1; apply(); }}
-  }}
-  function visibleLevelGroup() {{
+    else { scale = s; tx = tx1; ty = ty1; apply(); }
+  }
+  function visibleLevelGroup() {
     var g = null;
-    root.querySelectorAll('.fp-level').forEach(function(el) {{
+    root.querySelectorAll('.fp-level').forEach(function(el) {
       if (el.style.display !== 'none') g = g || el;
-    }});
+    });
     return g;
-  }}
-  function fitContent(animate) {{
+  }
+  function fitContent(animate) {
     var g = visibleLevelGroup();
     if (!g) return;
     var b;
-    try {{ b = g.getBBox(); }} catch (e) {{ return; }}
+    try { b = g.getBBox(); } catch (e) { return; }
     if (!b || !b.width || !b.height) return;
     focusBox(b.x, b.y, b.width, b.height, 0.92, !!animate);
-  }}
+  }
 
   // ---------- levels ----------
-  function setLevel(lv, opts) {{
-    opts = opts || {{}};
-    root.querySelectorAll('.fp-levels button').forEach(function(b) {{
+  function setLevel(lv, opts) {
+    opts = opts || {};
+    root.querySelectorAll('.fp-levels button').forEach(function(b) {
       b.classList.toggle('active', b.getAttribute('data-lv') === lv);
-    }});
-    root.querySelectorAll('.fp-level').forEach(function(g) {{
+    });
+    root.querySelectorAll('.fp-level').forEach(function(g) {
       g.style.display = (g.getAttribute('data-lv') === lv) ? '' : 'none';
-    }});
+    });
+    renderOverlays(); syncOverlayCtl();
     if (opts.fit !== false) fitContent(true);
-  }}
-  function currentLevel() {{
+  }
+  function currentLevel() {
     var b = root.querySelector('.fp-levels button.active');
     return b ? b.getAttribute('data-lv') : '';
-  }}
-  root.querySelectorAll('.fp-levels button').forEach(function(b) {{
-    b.onclick = function() {{ setLevel(b.getAttribute('data-lv')); }};
-  }});
+  }
+  root.querySelectorAll('.fp-levels button').forEach(function(b) {
+    b.onclick = function() { setLevel(b.getAttribute('data-lv')); };
+  });
 
   // ---------- inspector ----------
-  function kv(k, v) {{
+  function kv(k, v) {
     return '<div class="fp-kv"><span class="k">' + esc(k)
       + '</span><span class="v">' + esc(v || '—') + '</span></div>';
-  }}
-  function showInspect(info) {{
+  }
+  // Write one assignment back to the model (kernel) + update local state. The
+  // caller is responsible for recoloring afterwards (so bulk writes recolor
+  // once, not once per space).
+  function writeSpaceProp(cid, name, value) {
+    sendToKernel({ kind: 'fp_set_prop', cid: cid, name: name, value: value });
+    var info = data[cid];
+    if (info) {
+      info.additional_props = info.additional_props || {};
+      if (value === '') delete info.additional_props[name];
+      else info.additional_props[name] = value;
+    }
+  }
+  function recolorAfterAssign(name) {
+    if (cbKey === 'additional_props' && cbProp === name) recolor(cbKey, cbProp);
+    else applyColors();
+  }
+  // Apply an assignment to every selected space (bulk) or just one.
+  function assignProp(name, value) {
+    selected.forEach(function(cid) { writeSpaceProp(cid, name, value); });
+    recolorAfterAssign(name);
+    refreshInspect();
+  }
+
+  function optionsFor(name, cur) {
+    var opts = '<option value="">— none —</option>';
+    editableProps[name].forEach(function(v) {
+      opts += '<option value="' + esc(v) + '"'
+        + (v === cur ? ' selected' : '') + '>' + esc(v) + '</option>';
+    });
+    return opts;
+  }
+  function bindEditSelects() {
+    inspect.querySelectorAll('.fp-prop-edit').forEach(function(sel) {
+      sel.addEventListener('change', function() {
+        if (sel.value === '__mixed__') return;
+        assignProp(sel.getAttribute('data-name'), sel.value);
+      });
+    });
+  }
+
+  // Refresh the right-hand inspector to match the current selection: a
+  // placeholder when empty, full details for a single space, or a bulk-assign
+  // panel when several are selected.
+  function refreshInspect() {
+    if (selected.size === 0) {
+      inspect.innerHTML = '<span class="muted">Select a space in the list or '
+        + 'plan to inspect it. Ctrl-click to add more; Shift-click (or '
+        + '“Select filtered”) to grab everything in the list.</span>';
+      return;
+    }
+    if (selected.size === 1) {
+      var only = primaryCid && selected.has(primaryCid)
+        ? primaryCid : selected.values().next().value;
+      showInspect(data[only]);
+    } else {
+      showBulkInspect();
+    }
+  }
+
+  function showInspect(info) {
     var ft2 = info.area * 10.7639;
     var h = '<h4>' + esc(info.name) + '</h4>'
       + kv('Level', info.level)
@@ -814,602 +948,531 @@ _JS = r"""
     if (info.heating_plant) h += kv('Heating Plant', info.heating_plant);
     if (info.cooling_plant) h += kv('Cooling Plant', info.cooling_plant);
     if (info.construction_set) h += kv('Construction Set', info.construction_set);
-    if (info.outdoor_air) h += kv('Outdoor Air', info.outdoor_air);
-    var ap = info.additional_props || {{}};
-    Object.keys(ap).sort().forEach(function(k) {{ h += kv(k, ap[k]); }});
+    var ap = info.additional_props || {};
+    var editKeys = Object.keys(editableProps);
+    var editSet = {};
+    editKeys.forEach(function(k) { editSet[k] = true; });
+    // Read-only additional properties first; editable ones are dropdowns below.
+    Object.keys(ap).sort().forEach(function(k) { if (!editSet[k]) h += kv(k, ap[k]); });
+    if (editKeys.length) {
+      h += '<div class="fp-edit-head">Assign</div>';
+      editKeys.sort().forEach(function(name) {
+        var cur = (ap[name] != null) ? String(ap[name]) : '';
+        h += '<div class="fp-kv fp-kv-edit"><span class="k">' + esc(name)
+          + '</span><select class="fp-prop-edit" data-name="' + esc(name)
+          + '">' + optionsFor(name, cur) + '</select></div>';
+      });
+    }
     inspect.innerHTML = h;
-  }}
+    bindEditSelects();
+  }
 
-  // ---------- selection (two-way, multi-select) ----------
-  function toggleSelect(cid, opts) {{
-    opts = opts || {{}};
-    var info = data[cid];
-    if (!info) return;
-    if (selSet.has(cid)) {{
-      // deselect
-      selSet.delete(cid);
-      root.querySelectorAll('.sp[data-cid="' + cid + '"]').forEach(function(el) {{ el.classList.remove('sel'); }});
-      var prow = listEl.querySelector('.fp-row[data-cid="' + cid + '"]');
-      if (prow) prow.classList.remove('sel');
-      var arr = Array.from(selSet);
-      lastCid = arr.length ? arr[arr.length - 1] : null;
-    }} else {{
-      // add to selection
-      selSet.add(cid);
-      lastCid = cid;
-      if (info.level !== currentLevel()) setLevel(info.level, {{ fit: false }});
-      var polys = root.querySelectorAll('.sp[data-cid="' + cid + '"]');
-      polys.forEach(function(el) {{ el.classList.add('sel'); }});
-      var row = listEl.querySelector('.fp-row[data-cid="' + cid + '"]');
-      if (row) {{
-        row.classList.add('sel');
-        if (opts.scrollList) row.scrollIntoView({{ block: 'nearest' }});
-      }}
-      if (opts.focus && polys.length) {{
-        var bx = Infinity, by = Infinity, bX = -Infinity, bY = -Infinity;
-        polys.forEach(function(el) {{
-          var b = el.getBBox();
-          bx = Math.min(bx, b.x); by = Math.min(by, b.y);
-          bX = Math.max(bX, b.x + b.width); bY = Math.max(bY, b.y + b.height);
-        }});
-        focusBox(bx, by, bX - bx, bY - by, 0.30, true);
-      }}
-    }}
-    if (lastCid) showInspect(data[lastCid]);
-    else inspect.innerHTML = '<span class="muted">Select a space in the list or plan to inspect it.</span>';
-    updateSelCount();
-    if (update3d) update3d();
-  }}
+  function showBulkInspect() {
+    var cids = Array.from(selected);
+    var totalArea = 0;
+    cids.forEach(function(c) { var i = data[c]; if (i) totalArea += i.area; });
+    var h = '<h4>' + cids.length + ' spaces selected</h4>'
+      + kv('Total Floor Area', totalArea.toFixed(1) + ' m² · '
+          + (totalArea * 10.7639).toFixed(0) + ' ft²');
+    var editKeys = Object.keys(editableProps);
+    if (editKeys.length) {
+      h += '<div class="fp-edit-head">Bulk assign</div>';
+      editKeys.sort().forEach(function(name) {
+        // Show the shared value if every selected space agrees, else “mixed”.
+        var seen = {};
+        cids.forEach(function(c) {
+          var ap = (data[c] || {}).additional_props || {};
+          seen[ap[name] != null ? String(ap[name]) : ''] = true;
+        });
+        var vals = Object.keys(seen);
+        var cur = vals.length === 1 ? vals[0] : '__mixed__';
+        var opts = (cur === '__mixed__')
+          ? '<option value="__mixed__" selected>— mixed —</option>'
+            + optionsFor(name, '__mixed__')
+          : optionsFor(name, cur);
+        h += '<div class="fp-kv fp-kv-edit"><span class="k">' + esc(name)
+          + '</span><select class="fp-prop-edit" data-name="' + esc(name)
+          + '">' + opts + '</select></div>';
+      });
+    }
+    h += '<div class="fp-edit-head">Spaces</div><div class="fp-sel-list">';
+    cids.slice(0, 60).forEach(function(c) {
+      var i = data[c];
+      if (i) h += '<div class="fp-sel-item" title="' + esc(i.name) + '">'
+        + esc(i.name) + '</div>';
+    });
+    if (cids.length > 60)
+      h += '<div class="fp-sel-item muted">+' + (cids.length - 60) + ' more…</div>';
+    h += '</div>';
+    inspect.innerHTML = h;
+    bindEditSelects();
+  }
 
-  function updateSelCount() {{
-    var n = selSet.size;
-    root.classList.toggle('fp-has-sel', n > 0);
-    var badge = root.querySelector('.fp-sel-badge');
-    if (badge) {{ badge.textContent = n + ' selected'; badge.classList.toggle('show', n > 0); }}
-    var cb = root.querySelector('.fp-copy-btn');
-    if (cb) {{
-      cb.disabled = n === 0;
-      cb.title = n === 0 ? 'Select spaces to copy code' : 'Copy Python code for ' + n + ' space' + (n === 1 ? '' : 's');
-    }}
-    if (typeof updateAssignBtn === 'function') updateAssignBtn();
-    if (typeof updateTypeRowStates === 'function') updateTypeRowStates();
-  }}
-
-  function clearSelection() {{
-    if (!selSet.size) return;
-    root.querySelectorAll('.sp.sel').forEach(function(el) {{ el.classList.remove('sel'); }});
-    listEl.querySelectorAll('.fp-row.sel').forEach(function(el) {{ el.classList.remove('sel'); }});
-    selSet.clear();
-    lastCid = null;
-    inspect.innerHTML = '<span class="muted">Select a space in the list or plan to inspect it.</span>';
-    updateSelCount();
-    if (update3d) update3d();
-  }}
-  // Esc clears the selection.
-  document.addEventListener('keydown', function(e) {{
-    if (e.key === 'Escape') clearSelection();
-  }});
-
-  // Bulk-select a list of cids without switching levels (for "Select all" and
-  // "select every space of this type").
-  function selectMany(cids) {{
-    cids.forEach(function(cid) {{
-      if (selSet.has(cid) || !data[cid]) return;
-      selSet.add(cid);
-      lastCid = cid;
-      root.querySelectorAll('.sp[data-cid="' + cid + '"]').forEach(function(el) {{ el.classList.add('sel'); }});
+  // ---------- selection (two-way) ----------
+  // Paint .sel on every selected space (plan polygons + list rows), clearing
+  // any that are no longer selected, and update the selected-count chip.
+  function paintSel() {
+    root.querySelectorAll('.sp.sel').forEach(function(el) {
+      if (!selected.has(el.getAttribute('data-cid'))) el.classList.remove('sel');
+    });
+    listEl.querySelectorAll('.fp-row.sel').forEach(function(el) {
+      if (!selected.has(el.getAttribute('data-cid'))) el.classList.remove('sel');
+    });
+    selected.forEach(function(cid) {
+      root.querySelectorAll('.sp[data-cid="' + cid + '"]').forEach(function(el) { el.classList.add('sel'); });
       var row = listEl.querySelector('.fp-row[data-cid="' + cid + '"]');
       if (row) row.classList.add('sel');
-    }});
-    if (lastCid) showInspect(data[lastCid]);
-    updateSelCount();
-    if (update3d) update3d();
-  }}
-  // Every space currently shown (not hidden via the legend filters).
-  function visibleCids() {{
-    return Object.keys(data).filter(function(cid) {{
-      return !hiddenVals[getVal(data[cid], cbKey, cbProp)];
-    }});
-  }}
-  function selectAllVisible() {{ selectMany(visibleCids()); }}
-  // All spaces sharing a value under the current "Color by" (e.g. one Space Type).
-  function selectByValue(val) {{
-    selectMany(Object.keys(data).filter(function(cid) {{
-      return getVal(data[cid], cbKey, cbProp) === val;
-    }}));
-  }}
+    });
+    var count = root.querySelector('.fp-selcount');
+    if (count) count.textContent = selected.size ? (selected.size + ' selected') : '';
+    update3d();   // keep the 3D view's highlighted spaces in sync
+  }
 
-  var selectAllBtn = root.querySelector('.fp-selectall-btn');
-  if (selectAllBtn) selectAllBtn.addEventListener('click', selectAllVisible);
+  function focusOnCid(cid) {
+    var polys = root.querySelectorAll('.sp[data-cid="' + cid + '"]');
+    if (!polys.length) return;
+    var bx = Infinity, by = Infinity, bX = -Infinity, bY = -Infinity;
+    polys.forEach(function(el) {
+      var b = el.getBBox();
+      bx = Math.min(bx, b.x); by = Math.min(by, b.y);
+      bX = Math.max(bX, b.x + b.width); bY = Math.max(bY, b.y + b.height);
+    });
+    focusBox(bx, by, bX - bx, bY - by, 0.30, true);
+  }
 
-  function deselectMany(cids) {{
-    var changed = false;
-    cids.forEach(function(cid) {{
-      if (!selSet.has(cid)) return;
-      selSet.delete(cid); changed = true;
-      root.querySelectorAll('.sp[data-cid="' + cid + '"]').forEach(function(el) {{ el.classList.remove('sel'); }});
+  // Select every space whose list row is currently visible (i.e. matches the
+  // search filter) — the bulk path for "assign all of these at once".
+  function selectAllFiltered() {
+    selected.clear();
+    listEl.querySelectorAll('.fp-row').forEach(function(row) {
+      if (!row.classList.contains('hide')) selected.add(row.getAttribute('data-cid'));
+    });
+    primaryCid = null;
+    paintSel();
+    refreshInspect();
+  }
+
+  // opts: additive (Ctrl/Cmd — toggle one), range (Shift — select all
+  // filtered), scrollList, focus (zoom the plan to the space).
+  function select(cid, opts) {
+    opts = opts || {};
+    var info = data[cid];
+    if (!info) return;
+    if (opts.range) { selectAllFiltered(); primaryCid = cid; return; }
+    if (opts.additive) {
+      if (selected.has(cid)) { selected.delete(cid); if (primaryCid === cid) primaryCid = null; }
+      else { selected.add(cid); primaryCid = cid; }
+    } else {
+      selected.clear();
+      selected.add(cid);
+      primaryCid = cid;
+      if (info.level !== currentLevel()) setLevel(info.level, { fit: false });
+    }
+    paintSel();
+    refreshInspect();
+    if (opts.scrollList) {
       var row = listEl.querySelector('.fp-row[data-cid="' + cid + '"]');
-      if (row) row.classList.remove('sel');
-    }});
-    if (!changed) return;
-    var arr = Array.from(selSet); lastCid = arr.length ? arr[arr.length - 1] : null;
-    if (lastCid) showInspect(data[lastCid]);
-    else inspect.innerHTML = '<span class="muted">Select a space in the list or plan to inspect it.</span>';
-    updateSelCount();
-    if (update3d) update3d();
-  }}
+      if (row) row.scrollIntoView({ block: 'nearest' });
+    }
+    if (opts.focus && !opts.additive) focusOnCid(cid);
+  }
 
-  // ---------- space-type list ----------
-  var typeListEl = root.querySelector('.fp-typelist');
-  var listMode = 'spaces';
-  function spacesOfType(t) {{
-    return Object.keys(data).filter(function(cid) {{
-      return (data[cid].type || '(Unassigned)') === t;
-    }});
-  }}
-  // Click a type: select all its spaces, or deselect them if all already selected.
-  function toggleType(t) {{
-    var cids = spacesOfType(t);
-    if (!cids.length) return;
-    if (cids.every(function(c) {{ return selSet.has(c); }})) deselectMany(cids);
-    else selectMany(cids);
-  }}
-  function updateTypeRowStates() {{
-    if (!typeListEl) return;
-    typeListEl.querySelectorAll('.fp-trow').forEach(function(row) {{
-      var cids = spacesOfType(row.getAttribute('data-type'));
-      var all = cids.length && cids.every(function(c) {{ return selSet.has(c); }});
-      row.classList.toggle('active', !!all);
-    }});
-  }}
-  // (Re)build the Space Types list from the current space data so it always
-  // reflects the model — including space types assigned live in the panel.
-  function buildTypeList() {{
-    if (!typeListEl) return;
-    var counts = {{}};
-    Object.keys(data).forEach(function(cid) {{
-      var t = data[cid].type || '(Unassigned)';
-      counts[t] = (counts[t] || 0) + 1;
-    }});
-    var names = Object.keys(counts).sort(function(a, b) {{
-      if (a === '(Unassigned)') return 1;
-      if (b === '(Unassigned)') return -1;
-      return a.localeCompare(b, undefined, {{ numeric: true }});
-    }});
-    var cm = buildColorMap('type', '');
-    function attr(s) {{ return esc(s).replace(/"/g, '&quot;'); }}
-    var body = names.map(function(t) {{
-      var nn = counts[t];
-      return '<div class="fp-row fp-trow" data-type="' + attr(t) + '">'
-        + '<span class="sw" style="background:' + (cm[t] || NONE_COLOR) + '"></span>'
-        + '<span class="meta"><span class="nm" title="' + attr(t) + '">' + esc(t) + '</span>'
-        + '<span class="sub">' + nn + ' space' + (nn === 1 ? '' : 's') + '</span></span></div>';
-    }}).join('');
-    typeListEl.innerHTML = body + '<div class="fp-noresults">No space types match.</div>';
-    typeListEl.querySelectorAll('.fp-trow').forEach(function(row) {{
-      row.addEventListener('click', function() {{ toggleType(row.getAttribute('data-type')); }});
-    }});
-    updateTypeRowStates();
-    runSearch();
-  }}
-  // Spaces | Space Types toggle.
-  root.querySelectorAll('.fp-lm-btn').forEach(function(btn) {{
-    btn.addEventListener('click', function() {{
-      listMode = btn.getAttribute('data-listmode');
-      root.querySelectorAll('.fp-lm-btn').forEach(function(b) {{ b.classList.toggle('active', b === btn); }});
-      var types = listMode === 'types';
-      listEl.style.display = types ? 'none' : '';
-      if (typeListEl) typeListEl.style.display = types ? '' : 'none';
-      var s = root.querySelector('.fp-search');
-      if (s) {{ s.value = ''; s.placeholder = types ? 'Search space types…' : 'Search spaces…'; }}
-      buildTypeList();
-    }});
-  }});
-
-  root.querySelectorAll('.sp').forEach(function(el) {{
+  root.querySelectorAll('.sp').forEach(function(el) {
     var cid = el.getAttribute('data-cid');
-    el.addEventListener('click', function(e) {{
+    el.addEventListener('click', function(e) {
       e.stopPropagation();
-      toggleSelect(cid, {{ scrollList: true }});
-    }});
+      select(cid, { scrollList: true, additive: e.ctrlKey || e.metaKey, range: e.shiftKey });
+    });
     var info = data[cid];
     var t = document.createElementNS('http://www.w3.org/2000/svg', 'title');
     t.textContent = info.name + '  ·  ' + info.area.toFixed(1) + ' m²';
     el.appendChild(t);
-  }});
+  });
 
-  listEl.querySelectorAll('.fp-row').forEach(function(row) {{
-    row.addEventListener('click', function() {{
-      toggleSelect(row.getAttribute('data-cid'), {{ focus: true }});
-    }});
-  }});
-  listEl.querySelectorAll('.fp-lvl-head').forEach(function(h) {{
-    h.addEventListener('click', function() {{ setLevel(h.getAttribute('data-lv')); }});
-  }});
-
-  // ---------- toast ----------
-  var toast = root.querySelector('.fp-toast');
-  function flashToast(text) {{
-    if (!toast) return;
-    toast.textContent = text || 'Copied!';
-    toast.classList.add('show');
-    clearTimeout(toast._t);
-    toast._t = setTimeout(function() {{ toast.classList.remove('show'); }}, 1800);
-  }}
-
-  // ---------- copy code button ----------
-  var copyBtn = root.querySelector('.fp-copy-btn');
-  if (copyBtn) {{
-    copyBtn.addEventListener('click', function() {{
-      var names = [];
-      selSet.forEach(function(cid) {{ if (data[cid]) names.push(data[cid].name); }});
-      names.sort();
-      var code = 'model.collect_by_name(OsmObject.Space, ' + JSON.stringify(names) + ')';
-      if (navigator.clipboard && navigator.clipboard.writeText) {{
-        navigator.clipboard.writeText(code).then(function() {{ flashToast('Copied!'); }})
-          .catch(function() {{ prompt('Copy:', code); }});
-      }} else {{
-        prompt('Copy:', code);
-      }}
-    }});
-  }}
+  listEl.querySelectorAll('.fp-row').forEach(function(row) {
+    row.addEventListener('click', function(e) {
+      var mod = e.ctrlKey || e.metaKey || e.shiftKey;
+      select(row.getAttribute('data-cid'),
+        { focus: !mod, additive: e.ctrlKey || e.metaKey, range: e.shiftKey });
+    });
+  });
+  listEl.querySelectorAll('.fp-lvl-head').forEach(function(h) {
+    h.addEventListener('click', function() { setLevel(h.getAttribute('data-lv')); });
+  });
 
   // ---------- color by ----------
-  function getVal(info, key, prop) {{
+  function getVal(info, key, prop) {
     if (key === 'type') return info.type || '(None)';
     if (key === 'zone') return info.zone || '(None)';
     if (key === 'heating_plant') return info.heating_plant || '(None)';
     if (key === 'cooling_plant') return info.cooling_plant || '(None)';
     if (key === 'construction_set') return info.construction_set || '(None)';
-    if (key === 'outdoor_air') return info.outdoor_air || '(None)';
-    if (key === 'additional_props') {{
-      var ap = info.additional_props || {{}};
+    if (key === 'additional_props') {
+      var ap = info.additional_props || {};
       return ap[prop] || '(None)';
-    }}
+    }
     return '(None)';
-  }}
-  function buildColorMap(key, prop) {{
+  }
+  function buildColorMap(key, prop) {
     var vals = [];
-    Object.keys(data).forEach(function(cid) {{
+    Object.keys(data).forEach(function(cid) {
       var v = getVal(data[cid], key, prop);
       if (vals.indexOf(v) < 0) vals.push(v);
-    }});
-    vals.sort(function(a, b) {{
+    });
+    vals.sort(function(a, b) {
       if (a === '(None)') return 1;
       if (b === '(None)') return -1;
-      return a.localeCompare(b, undefined, {{ numeric: true }});
-    }});
-    var cm = {{}}; var pi = 0;
-    vals.forEach(function(v) {{
+      return a.localeCompare(b, undefined, { numeric: true });
+    });
+    var cm = {}; var pi = 0;
+    vals.forEach(function(v) {
       cm[v] = (v === '(None)') ? NONE_COLOR : PALETTE[pi++ % PALETTE.length];
-    }});
+    });
     return cm;
-  }}
-  function applyColors() {{
-    root.querySelectorAll('.sp').forEach(function(el) {{
+  }
+  function applyColors() {
+    root.querySelectorAll('.sp').forEach(function(el) {
       var v = getVal(data[el.getAttribute('data-cid')], cbKey, cbProp);
       el.style.fill = colorMap[v] || NONE_COLOR;
       el.classList.toggle('off', !!hiddenVals[v]);
-    }});
-    listEl.querySelectorAll('.fp-row').forEach(function(row) {{
+    });
+    listEl.querySelectorAll('.fp-row').forEach(function(row) {
       var v = getVal(data[row.getAttribute('data-cid')], cbKey, cbProp);
       row.querySelector('.sw').style.background = colorMap[v] || NONE_COLOR;
-    }});
-  }}
-  function legendLabel(key, prop) {{
+    });
+  }
+  function legendLabel(key, prop) {
     if (key === 'type') return 'Space Types';
     if (key === 'zone') return 'Thermal Zones';
     if (key === 'heating_plant') return 'Heating Plants';
     if (key === 'cooling_plant') return 'Cooling Plants';
     if (key === 'construction_set') return 'Construction Sets';
-    if (key === 'outdoor_air') return 'Outdoor Air';
     if (key === 'additional_props') return prop || 'Property';
     return 'Legend';
-  }}
-  function buildLegend() {{
-    hiddenVals = {{}};
+  }
+  function buildLegend() {
+    hiddenVals = {};
     legendTitle.textContent = legendLabel(cbKey, cbProp);
     var body = '';
-    Object.keys(colorMap).forEach(function(v) {{
-      body += '<div class="lg-item" data-val="' + esc(v) + '" '
-        + 'title="Click to show/hide · Double-click to select all">'
+    Object.keys(colorMap).forEach(function(v) {
+      body += '<div class="lg-item" data-val="' + esc(v) + '">'
         + '<span class="sw" style="background:' + colorMap[v] + '"></span>'
-        + '<span class="nm">' + esc(v) + '</span></div>';
-    }});
+        + '<span class="nm" title="' + esc(v) + '">' + esc(v) + '</span></div>';
+    });
     legendBody.innerHTML = body;
-    legendBody.querySelectorAll('.lg-item').forEach(function(item) {{
-      item.onclick = function() {{
+    legendBody.querySelectorAll('.lg-item').forEach(function(item) {
+      item.onclick = function() {
         var v = item.getAttribute('data-val');
         hiddenVals[v] = item.classList.toggle('off');
         applyColors();
-      }};
-      // Double-click selects every space of this value (bulk assign workflow).
-      item.ondblclick = function() {{
-        selectByValue(item.getAttribute('data-val'));
-      }};
-    }});
-  }}
-  function recolor(key, prop) {{
+      };
+    });
+  }
+  function recolor(key, prop) {
     cbKey = key; cbProp = prop || '';
     colorMap = buildColorMap(cbKey, cbProp);
     buildLegend();
     applyColors();
-    if (typeof buildTypeList === 'function') buildTypeList();
-  }}
+  }
 
   var cbSelect = root.querySelector('.fp-cb-select');
   var propSelect = root.querySelector('.fp-prop-select');
-  (meta.additional_prop_names || []).forEach(function(p) {{
+  (meta.additional_prop_names || []).forEach(function(p) {
     var opt = document.createElement('option');
     opt.value = p; opt.textContent = p;
     propSelect.appendChild(opt);
-  }});
-  cbSelect.addEventListener('change', function() {{
+  });
+  cbSelect.addEventListener('change', function() {
     var key = cbSelect.value;
     var isProp = key === 'additional_props';
     propSelect.style.display = isProp ? '' : 'none';
     recolor(key, isProp ? propSelect.value : '');
-    refreshAssignPanel();
-  }});
-  propSelect.addEventListener('change', function() {{
+  });
+  propSelect.addEventListener('change', function() {
     recolor('additional_props', propSelect.value);
-    refreshAssignPanel();
-  }});
-
-  // ---------- assignment (staged; applied to model on "Update .osm") ----------
-  var assignSec = root.querySelector('.fp-assign-sec');
-  var assignTitle = root.querySelector('.fp-assign-title');
-  var assignSelect = root.querySelector('.fp-assign-select');
-  var assignInput = root.querySelector('.fp-assign-input');
-  var assignDatalist = root.querySelector('.fp-assign-body datalist');
-  var assignBtn = root.querySelector('.fp-assign-btn');
-  var savebar = root.querySelector('.fp-savebar');
-  var pendingEl = root.querySelector('.fp-pending');
-  var saveBtn = root.querySelector('.fp-save-btn');
-  var revertBtn = root.querySelector('.fp-revert-btn');
-  var staged = {{}};   // cid -> snapshot {{type, construction_set, additional_props}}
-
-  function assignDim() {{
-    if (cbKey === 'type') return 'type';
-    if (cbKey === 'construction_set') return 'construction_set';
-    if (cbKey === 'outdoor_air') return 'outdoor_air';
-    if (cbKey === 'additional_props') return 'additional_props';
-    return null;  // zone / plants are derived, not directly assignable
-  }}
-  function fillSelect(list) {{
-    if (!list || !list.length) {{
-      assignSelect.innerHTML = '<option value="">(none in model)</option>'; return;
-    }}
-    assignSelect.innerHTML = list.map(function(v) {{
-      return '<option value="' + esc(v) + '">' + esc(v) + '</option>';
-    }}).join('');
-  }}
-  function refreshAssignPanel() {{
-    if (!meta.assignable || !assignDim()) {{ assignSec.style.display = 'none'; return; }}
-    assignSec.style.display = '';
-    var dim = assignDim();
-    if (dim === 'type') {{
-      assignTitle.textContent = 'Assign Space Type';
-      assignSelect.style.display = ''; assignInput.style.display = 'none';
-      fillSelect(meta.all_space_types);
-    }} else if (dim === 'construction_set') {{
-      assignTitle.textContent = 'Assign Construction Set';
-      assignSelect.style.display = ''; assignInput.style.display = 'none';
-      fillSelect(meta.all_construction_sets);
-    }} else if (dim === 'outdoor_air') {{
-      assignTitle.textContent = 'Assign Outdoor Air';
-      assignSelect.style.display = ''; assignInput.style.display = 'none';
-      fillSelect(meta.all_outdoor_air);
-    }} else {{
-      assignTitle.textContent = 'Set "' + (cbProp || 'Property') + '"';
-      assignSelect.style.display = 'none'; assignInput.style.display = '';
-      var vals = Object.keys(colorMap).filter(function(v) {{ return v !== '(None)'; }});
-      assignDatalist.innerHTML = vals.map(function(v) {{
-        return '<option value="' + esc(v) + '"></option>';
-      }}).join('');
-    }}
-    updateAssignBtn();
-  }}
-  function updateAssignBtn() {{
-    if (!assignBtn) return;
-    var n = selSet.size;
-    assignBtn.disabled = n === 0 || !meta.assignable || !assignDim();
-    assignBtn.textContent = n === 0 ? 'Select spaces first'
-      : 'Apply to ' + n + ' space' + (n === 1 ? '' : 's');
-  }}
-  function stageAssign() {{
-    var dim = assignDim();
-    if (!dim || !selSet.size) return;
-    var value = (dim === 'additional_props') ? assignInput.value : assignSelect.value;
-    if (dim !== 'additional_props' && !value) return;
-    selSet.forEach(function(cid) {{
-      var info = data[cid];
-      if (!info) return;
-      if (!staged[cid]) staged[cid] = {{
-        type: info.type, construction_set: info.construction_set,
-        outdoor_air: info.outdoor_air,
-        additional_props: Object.assign({{}}, info.additional_props || {{}})
-      }};
-      if (dim === 'type') info.type = value;
-      else if (dim === 'construction_set') info.construction_set = value;
-      else if (dim === 'outdoor_air') info.outdoor_air = value;
-      else {{
-        info.additional_props = info.additional_props || {{}};
-        info.additional_props[cbProp] = value;
-      }}
-    }});
-    recolor(cbKey, cbProp);
-    refreshAssignPanel();
-    if (lastCid) showInspect(data[lastCid]);
-    updateSaveBar();
-    flashToast('Staged — review & Update .osm');
-  }}
-  function updateSaveBar() {{
-    var n = Object.keys(staged).length;
-    if (savebar) savebar.classList.toggle('show', n > 0);
-    if (pendingEl) pendingEl.textContent = n + ' space' + (n === 1 ? '' : 's') + ' pending';
-  }}
-  function buildChanges() {{
-    var changes = [];
-    Object.keys(staged).forEach(function(cid) {{
-      var snap = staged[cid], info = data[cid];
-      if (!info) return;
-      var ch = {{ cid: cid }}, any = false;
-      if (info.type !== snap.type) {{ ch.space_type = info.type; any = true; }}
-      if (info.construction_set !== snap.construction_set) {{
-        ch.construction_set = info.construction_set; any = true;
-      }}
-      if (info.outdoor_air !== snap.outdoor_air) {{
-        ch.outdoor_air = info.outdoor_air; any = true;
-      }}
-      var cur = info.additional_props || {{}}, old = snap.additional_props || {{}}, props = {{}};
-      Object.keys(cur).forEach(function(k) {{
-        if (cur[k] !== old[k]) {{ props[k] = cur[k]; any = true; }}
-      }});
-      if (Object.keys(props).length) ch.props = props;
-      if (any) changes.push(ch);
-    }});
-    return changes;
-  }}
-  function sendToKernel(payload) {{
-    var input = document.querySelector('.osm-edit-bridge input');
-    if (input) {{
-      var setter = Object.getOwnPropertyDescriptor(
-        window.HTMLInputElement.prototype, 'value').set;
-      setter.call(input, JSON.stringify(payload));
-      input.dispatchEvent(new Event('input', {{ bubbles: true }}));
-      input.dispatchEvent(new Event('change', {{ bubbles: true }}));
-      return true;
-    }}
-    return false;
-  }}
-  function doSave() {{
-    var changes = buildChanges();
-    if (!changes.length) {{ staged = {{}}; updateSaveBar(); return; }}
-    var ok = sendToKernel({{
-      kind: 'fp_assign', viewer_id: meta.viewer_id, changes: changes,
-      save: true, nonce: Date.now() + '-' + Math.random()
-    }});
-    staged = {{}};               // applied state is the new baseline
-    updateSaveBar();
-    flashToast(ok ? 'Applied to model ✓' : 'Install ipywidgets to apply edits');
-  }}
-  function doRevert() {{
-    Object.keys(staged).forEach(function(cid) {{
-      var snap = staged[cid], info = data[cid];
-      if (!info) return;
-      info.type = snap.type;
-      info.construction_set = snap.construction_set;
-      info.outdoor_air = snap.outdoor_air;
-      info.additional_props = snap.additional_props;
-    }});
-    staged = {{}};
-    recolor(cbKey, cbProp);
-    refreshAssignPanel();
-    if (lastCid) showInspect(data[lastCid]);
-    updateSaveBar();
-    flashToast('Reverted');
-  }}
-  if (assignBtn) assignBtn.addEventListener('click', stageAssign);
-  if (saveBtn) saveBtn.addEventListener('click', doSave);
-  if (revertBtn) revertBtn.addEventListener('click', doRevert);
+  });
 
   // ---------- search ----------
   var search = root.querySelector('.fp-search');
-  function runSearch() {{
+  var noRes = root.querySelector('.fp-noresults');
+  var selAllBtn = root.querySelector('.fp-selall');
+  function filteredCount() {
+    var n = 0;
+    listEl.querySelectorAll('.fp-row').forEach(function(row) {
+      if (!row.classList.contains('hide')) n++;
+    });
+    return n;
+  }
+  function syncSelAllLabel() {
+    if (selAllBtn) selAllBtn.textContent = 'Select filtered (' + filteredCount() + ')';
+  }
+  search.addEventListener('input', function() {
     var q = search.value.trim().toLowerCase();
-
-    // Space-types mode: filter the type rows by name; leave the plan as-is.
-    if (listMode === 'types' && typeListEl) {{
-      var th = 0;
-      typeListEl.querySelectorAll('.fp-trow').forEach(function(row) {{
-        var hay = (row.getAttribute('data-type') || '').toLowerCase();
-        var hit = !q || hay.indexOf(q) >= 0;
-        row.classList.toggle('hide', !hit);
-        if (hit) th++;
-      }});
-      var tnr = typeListEl.querySelector('.fp-noresults');
-      if (tnr) tnr.style.display = (q && !th) ? 'block' : 'none';
-      return;
-    }}
-
     var hits = 0;
-    listEl.querySelectorAll('.fp-row').forEach(function(row) {{
+    listEl.querySelectorAll('.fp-row').forEach(function(row) {
       var info = data[row.getAttribute('data-cid')];
       var hay = (info.name + ' ' + (info.type || '') + ' ' + (info.zone || '')).toLowerCase();
       var hit = !q || hay.indexOf(q) >= 0;
       row.classList.toggle('hide', !hit);
       if (hit) hits++;
-    }});
+    });
     // Hide level headers whose rows are all filtered out.
-    listEl.querySelectorAll('.fp-lvl-head').forEach(function(h) {{
+    listEl.querySelectorAll('.fp-lvl-head').forEach(function(h) {
       var lv = h.getAttribute('data-lv');
       var any = listEl.querySelector('.fp-row[data-lv="' + (window.CSS && CSS.escape ? CSS.escape(lv) : lv) + '"]:not(.hide)');
       h.style.display = any ? '' : 'none';
-    }});
-    var nr = listEl.querySelector('.fp-noresults');
-    if (nr) nr.style.display = (q && !hits) ? 'block' : 'none';
-    root.querySelectorAll('.sp').forEach(function(el) {{
+    });
+    if (noRes) noRes.style.display = (q && !hits) ? 'block' : 'none';
+    root.querySelectorAll('.sp').forEach(function(el) {
       var info = data[el.getAttribute('data-cid')];
       var hay = (info.name + ' ' + (info.type || '') + ' ' + (info.zone || '')).toLowerCase();
       el.classList.toggle('dim', !!q && hay.indexOf(q) < 0);
-    }});
-  }}
-  search.addEventListener('input', runSearch);
+    });
+    syncSelAllLabel();
+  });
+
+  // ---------- bulk select buttons ----------
+  if (selAllBtn) selAllBtn.addEventListener('click', selectAllFiltered);
+  var selClearBtn = root.querySelector('.fp-selclear');
+  if (selClearBtn) selClearBtn.addEventListener('click', function() {
+    selected.clear(); primaryCid = null; paintSel(); refreshInspect();
+  });
+  syncSelAllLabel();
 
   // ---------- labels ----------
   var lblChk = root.querySelector('.fp-labels');
-  lblChk.addEventListener('change', function() {{
-    root.querySelectorAll('.sp-lbl').forEach(function(t) {{
+  lblChk.addEventListener('change', function() {
+    root.querySelectorAll('.sp-lbl').forEach(function(t) {
       t.classList.toggle('hidden', !lblChk.checked);
-    }});
-  }});
+    });
+  });
+
+  // ---------- overlay show/hide + expander ----------
+  var ovShow = root.querySelector('.fp-ov-show');
+  function applyOverlayVisible() {
+    if (ovLayer) ovLayer.style.display = (ovShow && ovShow.checked) ? '' : 'none';
+  }
+  if (ovShow) ovShow.addEventListener('change', applyOverlayVisible);
+  var ovHead = root.querySelector('.fp-ov-head');
+  if (ovHead) ovHead.addEventListener('click', function() {
+    root.querySelector('.fp-ov-sec').classList.toggle('fp-collapsed');
+  });
 
   // ---------- pan / zoom ----------
-  svg.addEventListener('wheel', function(e) {{
+  svg.addEventListener('wheel', function(e) {
     e.preventDefault();
     var p = toSvg(e);
     zoomAt(e.deltaY < 0 ? 1.15 : 1 / 1.15, p.x, p.y);
-  }}, {{ passive: false }});
-  var drag = null;
-  svg.addEventListener('mousedown', function(e) {{
-    drag = {{ x: e.clientX, y: e.clientY, tx: tx, ty: ty }};
+  }, { passive: false });
+  var drag = null, ovDrag = null;
+  // True when a sheet is selected and unlocked — left-drag then moves the
+  // overlay (to align it to the plan) instead of panning, matching epout's
+  // lighting take-off.
+  function overlayEditable() {
+    var ov = selectedOv();
+    return (ov && !ov.locked) ? ov : null;
+  }
+  svg.addEventListener('mousedown', function(e) {
+    var ov = (e.button === 0) ? overlayEditable() : null;
+    if (ov) {
+      ovDrag = { x: e.clientX, y: e.clientY, ox: ov.offset_x || 0, oy: ov.offset_y || 0 };
+      svg.classList.add('grabbing');
+      e.preventDefault();
+      return;                         // don't pan while dragging the overlay
+    }
+    drag = { x: e.clientX, y: e.clientY, tx: tx, ty: ty };
     svg.classList.add('grabbing');
-  }});
-  window.addEventListener('mousemove', function(e) {{
-    if (!drag) return;
+  });
+  window.addEventListener('mousemove', function(e) {
     var m = svg.getScreenCTM();
+    if (ovDrag) {
+      var ov = selectedOv();
+      if (!ov) { ovDrag = null; return; }
+      // Geometry lives inside the camera group (vp), so screen→building scale
+      // is the CTM scale times the camera zoom.
+      ov.offset_x = ovDrag.ox + (e.clientX - ovDrag.x) / (m.a * scale);
+      ov.offset_y = ovDrag.oy + (e.clientY - ovDrag.y) / (m.d * scale);
+      renderOverlays();
+      return;
+    }
+    if (!drag) return;
     tx = drag.tx + (e.clientX - drag.x) / m.a;
     ty = drag.ty + (e.clientY - drag.y) / m.d;
     apply();
-  }});
-  window.addEventListener('mouseup', function() {{ drag = null; svg.classList.remove('grabbing'); }});
-  root.querySelector('[data-z="in"]').onclick = function() {{ var v = vbSize(); zoomAt(1.25, v.w / 2, v.h / 2); }};
-  root.querySelector('[data-z="out"]').onclick = function() {{ var v = vbSize(); zoomAt(1 / 1.25, v.w / 2, v.h / 2); }};
-  root.querySelector('[data-z="fit"]').onclick = function() {{ fitContent(true); }};
+  });
+  window.addEventListener('mouseup', function() {
+    if (ovDrag) { ovDrag = null; svg.classList.remove('grabbing'); persistOverlays(); return; }
+    drag = null; svg.classList.remove('grabbing');
+  });
+  root.querySelector('[data-z="in"]').onclick = function() { var v = vbSize(); zoomAt(1.25, v.w / 2, v.h / 2); };
+  root.querySelector('[data-z="out"]').onclick = function() { var v = vbSize(); zoomAt(1 / 1.25, v.w / 2, v.h / 2); };
+  root.querySelector('[data-z="fit"]').onclick = function() { fitContent(true); };
 
-  // ---------- init ----------
-  // Match the viewBox to the stage's real pixel aspect, then fit the first
-  // level. requestAnimationFrame so the layout has settled and clientWidth is
-  // accurate inside notebook output cells.
-  function init() {{
-    var w = stage.clientWidth || 900, h = stage.clientHeight || 580;
-    svg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
-    var first = root.querySelector('.fp-levels button');
-    setLevel(first ? first.getAttribute('data-lv') : '', {{ fit: false }});
-    recolor('type', '');
-    refreshAssignPanel();
-    updateSaveBar();
-    fitContent(false);
-  }}
-  if (stage.clientWidth) init();
-  else requestAnimationFrame(init);
+  // ---------- overlay controls ----------
+  function renderOverlayList() {
+    var box = root.querySelector('.fp-ov-list');
+    var list = curOvList();
+    box.innerHTML = '';
+    list.forEach(function(ov) {
+      var item = document.createElement('div');
+      item.className = 'fp-ov-item' + (ov.id === selectedOverlayId ? ' sel' : '');
+      item.innerHTML =
+        '<span class="nm" title="' + esc(ov.filename || 'sheet') + '">' + esc(ov.filename || 'sheet') + '</span>'
+        + '<span class="pg">p' + ((ov.page_index || 0) + 1) + '</span>'
+        + '<span class="lk">' + (ov.locked ? '🔒' : '✎') + '</span>'
+        + '<button class="rm" title="Remove this sheet">✕</button>';
+      item.addEventListener('click', function(e) {
+        if (e.target.classList.contains('rm')) {
+          sendToKernel({ kind: 'fp_overlay_remove', level: currentLevel(), overlay_id: ov.id });
+          return;
+        }
+        selectedOverlayId = ov.id; syncOverlayCtl();
+      });
+      box.appendChild(item);
+    });
+  }
+  function syncOverlayCtl() {
+    var list = curOvList();
+    if (!list.some(function(o) { return o.id === selectedOverlayId; }))
+      selectedOverlayId = list.length ? list[0].id : null;
+    var lvLabel = root.querySelector('.fp-ov-level');
+    if (lvLabel) lvLabel.textContent = currentLevel() ? ('· ' + currentLevel()) : '';
+    var status = root.querySelector('.fp-ov-status');
+    if (status) {
+      if (list.length) { status.textContent = list.length + ' sheet' + (list.length > 1 ? 's' : '') + ' on this level.'; status.classList.add('loaded'); }
+      else { status.textContent = 'No overlay for this level.'; status.classList.remove('loaded'); }
+    }
+    // Only show the toolbar Overlay toggle when this level has a sheet to toggle.
+    var ovSwitch = root.querySelector('.fp-ov-switch');
+    if (ovSwitch) ovSwitch.style.display = list.length ? '' : 'none';
+    applyOverlayVisible();
+    renderOverlayList();
+    var align = root.querySelector('.fp-ov-align');
+    var ov = selectedOv();
+    if (!ov) { align.style.display = 'none'; svg.style.cursor = ''; return; }
+    align.style.display = '';
+    var editing = !ov.locked;
+    // Unlocked → drag the sheet to align it (cursor hints it's movable).
+    svg.style.cursor = editing ? 'move' : '';
+    var lockBtn = root.querySelector('.fp-ov-lock');
+    lockBtn.textContent = editing ? '✎ Editing' : '🔒 Locked';
+    lockBtn.classList.toggle('editing', editing);
+    root.querySelector('.fp-ov-lockstate').textContent = editing ? 'drag to move · click to lock' : 'click to edit';
+    root.querySelector('.fp-ov-edit').style.display = editing ? '' : 'none';
+    var sx = ov.scale_x || ov.scale || 1, sy = ov.scale_y || ov.scale || 1;
+    root.querySelector('.fp-ov-opacity').value = Math.round(ov.opacity * 100);
+    root.querySelector('.fp-ov-scalex').value = Math.round(sx * 100);
+    root.querySelector('.fp-ov-scaley').value = Math.round(sy * 100);
+    root.querySelector('.fp-ov-opval').textContent = Math.round(ov.opacity * 100) + '%';
+    root.querySelector('.fp-ov-wval').textContent = Math.round(sx * 100) + '%';
+    root.querySelector('.fp-ov-hval').textContent = Math.round(sy * 100) + '%';
+    root.querySelector('.fp-ov-pagenum').value = (ov.page_index || 0) + 1;
+    var ct = root.querySelector('.fp-ov-pagect');
+    if (ct) ct.textContent = ov.page_count ? ('of ' + ov.page_count) : '';
+  }
+  root.querySelector('.fp-ov-lock').addEventListener('click', function() {
+    var ov = selectedOv(); if (!ov) return;
+    ov.locked = !ov.locked; syncOverlayCtl(); persistOverlays();
+  });
+  root.querySelector('.fp-ov-opacity').addEventListener('input', function(e) {
+    var ov = selectedOv(); if (!ov) return; ov.opacity = e.target.value / 100;
+    root.querySelector('.fp-ov-opval').textContent = e.target.value + '%';
+    renderOverlays();
+  });
+  root.querySelector('.fp-ov-opacity').addEventListener('change', persistOverlays);
+  root.querySelector('.fp-ov-scalex').addEventListener('input', function(e) {
+    var ov = selectedOv(); if (!ov) return; ov.scale_x = e.target.value / 100;
+    root.querySelector('.fp-ov-wval').textContent = e.target.value + '%';
+    renderOverlays();
+  });
+  root.querySelector('.fp-ov-scalex').addEventListener('change', persistOverlays);
+  root.querySelector('.fp-ov-scaley').addEventListener('input', function(e) {
+    var ov = selectedOv(); if (!ov) return; ov.scale_y = e.target.value / 100;
+    root.querySelector('.fp-ov-hval').textContent = e.target.value + '%';
+    renderOverlays();
+  });
+  root.querySelector('.fp-ov-scaley').addEventListener('change', persistOverlays);
+  root.querySelectorAll('.fp-ov-rotate button').forEach(function(b) {
+    b.addEventListener('click', function() {
+      var ov = selectedOv(); if (!ov) return;
+      var deg = parseFloat(b.getAttribute('data-rot'));
+      ov.rotation = (deg === 0) ? 0 : (ov.rotation || 0) + deg;
+      renderOverlays(); persistOverlays();
+    });
+  });
+  root.querySelectorAll('.fp-ov-nudge button').forEach(function(b) {
+    b.addEventListener('click', function() {
+      var ov = selectedOv(); if (!ov) return;
+      var step = Math.max(W, H) * 0.01;
+      var n = b.getAttribute('data-n');
+      if (n === 'left') ov.offset_x -= step; if (n === 'right') ov.offset_x += step;
+      if (n === 'up') ov.offset_y -= step; if (n === 'down') ov.offset_y += step;
+      renderOverlays(); persistOverlays();
+    });
+  });
+  function setOverlayPage(page) {
+    var ov = selectedOv(); if (!ov) return;
+    page = Math.max(1, page | 0);
+    sendToKernel({ kind: 'fp_overlay_page', level: currentLevel(), overlay_id: ov.id, page: page });
+  }
+  root.querySelectorAll('.fp-ov-pagebar button').forEach(function(b) {
+    b.addEventListener('click', function() {
+      var ov = selectedOv(); if (!ov) return;
+      var cur = (ov.page_index || 0) + 1;
+      setOverlayPage(b.getAttribute('data-pg') === 'next' ? cur + 1 : cur - 1);
+    });
+  });
+  root.querySelector('.fp-ov-pagenum').addEventListener('change', function(e) {
+    setOverlayPage(parseInt(e.target.value, 10) || 1);
+  });
+  var fileInput = root.querySelector('.fp-ov-file');
+  root.querySelector('.fp-ov-add').addEventListener('click', function() {
+    if (!currentLevel()) return;
+    fileInput.click();
+  });
+  fileInput.addEventListener('change', function() {
+    var file = fileInput.files && fileInput.files[0];
+    if (!file) return;
+    if (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name)) { fileInput.value = ''; return; }
+    var page = parseInt(root.querySelector('.fp-ov-page-in').value, 10) || 1;
+    var status = root.querySelector('.fp-ov-status');
+    if (status) status.textContent = 'Uploading ' + file.name + '…';
+    var reader = new FileReader();
+    reader.onload = function() {
+      sendToKernel({ kind: 'fp_overlay', level: currentLevel(), filename: file.name, page: page, data_b64: String(reader.result) });
+      fileInput.value = '';
+    };
+    reader.readAsDataURL(file);
+  });
+  function upsertOverlay(level, entry) {
+    if (!overlays[level]) overlays[level] = [];
+    var list = overlays[level], found = false;
+    for (var i = 0; i < list.length; i++) { if (list[i].id === entry.id) { list[i] = entry; found = true; break; } }
+    if (!found) list.push(entry);
+  }
+  model.on('msg:custom', function(msg) {
+    if (!msg) return;
+    if (msg.kind === 'overlay' || msg.kind === 'overlay_update') {
+      upsertOverlay(msg.level, {
+        id: msg.id, filename: msg.filename, uri: msg.uri,
+        page_index: msg.page_index, page_count: msg.page_count,
+        offset_x: msg.offset_x, offset_y: msg.offset_y,
+        scale_x: msg.scale_x, scale_y: msg.scale_y, rotation: msg.rotation,
+        opacity: msg.opacity, locked: !!msg.locked
+      });
+      if (msg.kind === 'overlay') selectedOverlayId = msg.id;
+      if (msg.level === currentLevel()) { renderOverlays(); syncOverlayCtl(); }
+    } else if (msg.kind === 'overlay_removed') {
+      if (overlays[msg.level]) overlays[msg.level] = overlays[msg.level].filter(function(o) { return o.id !== msg.overlay_id; });
+      if (msg.level === currentLevel()) { renderOverlays(); syncOverlayCtl(); }
+    } else if (msg.kind === 'overlay_error') {
+      var st = root.querySelector('.fp-ov-status'); if (st) st.textContent = msg.error || 'Overlay failed';
+    }
+  });
 
   // ======== 3D VIEW ========
-  var d3script = root.querySelector('script.fp-data3d');
-  var data3d = null;
-  try {{ if (d3script) data3d = JSON.parse(d3script.textContent); }} catch(e) {{}}
-  if (data3d) {{
+  var data3d = P.threed || null;
+  if (data3d && data3d.spaces && Object.keys(data3d.spaces).length) {
     var NS3 = 'http://www.w3.org/2000/svg';
     var svg3 = root.querySelector('svg.fp-3d-svg');
     var W3 = 860, H3 = 540;
@@ -1419,261 +1482,241 @@ _JS = r"""
     var mode3 = 'wire';  // 'wire' | 'fill'
     var base3 = (Math.min(W3, H3) * 0.44) / (data3d.radius || 1);
 
-    // Layer order: context wireframe → selected surfaces → sub-surfaces
     var gCtx3 = document.createElementNS(NS3, 'g');
     var gSel3 = document.createElementNS(NS3, 'g');
     var gSub3 = document.createElementNS(NS3, 'g');
     svg3.appendChild(gCtx3); svg3.appendChild(gSel3); svg3.appendChild(gSub3);
 
-    // Pre-build one <line> per surface edge for the wireframe context
+    // Pre-build one <line> per surface edge for the wireframe context.
     var ctx3Segs = [];
-    Object.keys(data3d.spaces).forEach(function(cid) {{
-      (data3d.spaces[cid] || []).forEach(function(surf) {{
+    Object.keys(data3d.spaces).forEach(function(cid) {
+      (data3d.spaces[cid] || []).forEach(function(surf) {
         var v = surf.v, n = v.length;
-        for (var i = 0; i < n; i++) {{
+        for (var i = 0; i < n; i++) {
           var ln = document.createElementNS(NS3, 'line');
           ln.setAttribute('stroke', '#94a3b8');
           ln.setAttribute('stroke-width', '0.5');
           gCtx3.appendChild(ln);
-          ctx3Segs.push({{cid: cid, a: v[i], b: v[(i + 1) % n]}});
-        }}
-      }});
-    }});
+          ctx3Segs.push({ cid: cid, a: v[i], b: v[(i + 1) % n] });
+        }
+      });
+    });
 
-    // ---- camera ----
     var rx3, ry3, rz3, ux3, uy3, uz3, sc3;
-    function cam3() {{
+    function cam3() {
       var ca = Math.cos(az3), sa = Math.sin(az3);
       var ce = Math.cos(el3), se = Math.sin(el3);
       var fx = ce * ca, fy = ce * sa, fz = se;
       rx3 = fy; ry3 = -fx; rz3 = 0;
       var rl = Math.hypot(rx3, ry3) || 1; rx3 /= rl; ry3 /= rl;
-      ux3 = ry3*fz - rz3*fy; uy3 = rz3*fx - rx3*fz; uz3 = rx3*fy - ry3*fx;
+      ux3 = ry3 * fz - rz3 * fy; uy3 = rz3 * fx - rx3 * fz; uz3 = rx3 * fy - ry3 * fx;
       sc3 = base3 * zoom3;
-    }}
-    function px3(x, y, z) {{ return W3/2 + panX3 + (x*rx3 + y*ry3 + z*rz3) * sc3; }}
-    function py3(x, y, z) {{ return H3/2 + panY3 - (x*ux3 + y*uy3 + z*uz3) * sc3; }}
-    function depth3(verts) {{
+    }
+    function px3(x, y, z) { return W3 / 2 + panX3 + (x * rx3 + y * ry3 + z * rz3) * sc3; }
+    function py3(x, y, z) { return H3 / 2 + panY3 - (x * ux3 + y * uy3 + z * uz3) * sc3; }
+    function depth3(verts) {
       var ca = Math.cos(az3), sa = Math.sin(az3), ce = Math.cos(el3), se = Math.sin(el3);
-      var fx = ce*ca, fy = ce*sa, fz = se, s = 0;
+      var fx = ce * ca, fy = ce * sa, fz = se, s = 0;
       for (var i = 0; i < verts.length; i++)
-        s += verts[i][0]*fx + verts[i][1]*fy + verts[i][2]*fz;
+        s += verts[i][0] * fx + verts[i][1] * fy + verts[i][2] * fz;
       return s / (verts.length || 1);
-    }}
+    }
 
-    // Base RGB per surface / sub-surface type; final color = base * shade.
-    var SURF_RGB = {{
+    var SURF_RGB = {
       wall: [206, 211, 220], roof: [150, 116, 96], roofceiling: [150, 116, 96],
       floor: [120, 128, 140]
-    }};
-    var SUB_RGB = {{
+    };
+    var SUB_RGB = {
       fixedwindow: [125, 205, 238], operablewindow: [125, 205, 238],
       glassdoor: [125, 205, 238], skylight: [125, 205, 238],
       tubulardaylightdome: [125, 205, 238], tubulardaylightdiffuser: [125, 205, 238],
       fixeddoor: [228, 152, 92], door: [228, 152, 92], overheaddoor: [228, 152, 92]
-    }};
-    // Boundary conditions that count as the building's exterior envelope.
-    var EXT_BC = {{outdoors: 1, ground: 1, groundfcfactormethod: 1,
+    };
+    var EXT_BC = { outdoors: 1, ground: 1, groundfcfactormethod: 1,
       groundslabpreprocessoraverage: 1, groundbasementpreprocessoraveragewall: 1,
-      foundation: 1}};
+      foundation: 1 };
 
-    function normal3(v) {{
-      // Newell's method — robust to non-planar / winding direction.
+    function normal3(v) {
       var nx = 0, ny = 0, nz = 0, a, b;
-      for (var i = 0; i < v.length; i++) {{
+      for (var i = 0; i < v.length; i++) {
         a = v[i]; b = v[(i + 1) % v.length];
         nx += (a[1] - b[1]) * (a[2] + b[2]);
         ny += (a[2] - b[2]) * (a[0] + b[0]);
         nz += (a[0] - b[0]) * (a[1] + b[1]);
-      }}
+      }
       var L = Math.hypot(nx, ny, nz) || 1;
       return [nx / L, ny / L, nz / L];
-    }}
-    function rgbaShade(rgb, shade, a) {{
+    }
+    function rgbaShade(rgb, shade, a) {
       return 'rgba(' + Math.round(rgb[0] * shade) + ',' + Math.round(rgb[1] * shade)
         + ',' + Math.round(rgb[2] * shade) + ',' + a + ')';
-    }}
+    }
+    function mkPoly3(verts, fill, stroke, sw) {
+      var pts = verts.map(function(v) {
+        return px3(v[0], v[1], v[2]).toFixed(1) + ',' + py3(v[0], v[1], v[2]).toFixed(1);
+      }).join(' ');
+      var elp = document.createElementNS(NS3, 'polygon');
+      elp.setAttribute('points', pts);
+      elp.setAttribute('fill', fill);
+      elp.setAttribute('stroke', stroke);
+      elp.setAttribute('stroke-width', String(sw));
+      elp.setAttribute('stroke-linejoin', 'round');
+      return elp;
+    }
 
-    function mkPoly3(verts, fill, stroke, sw, fo, so) {{
-      var pts = verts.map(function(v) {{
-        return px3(v[0],v[1],v[2]).toFixed(1) + ',' + py3(v[0],v[1],v[2]).toFixed(1);
-      }}).join(' ');
-      var el = document.createElementNS(NS3, 'polygon');
-      el.setAttribute('points', pts);
-      el.setAttribute('fill', fill);
-      el.setAttribute('stroke', stroke);
-      el.setAttribute('stroke-width', String(sw));
-      if (fo != null) el.setAttribute('fill-opacity', String(fo));
-      if (so != null) el.setAttribute('stroke-opacity', String(so));
-      el.setAttribute('stroke-linejoin', 'round');
-      return el;
-    }}
-
-    update3d = function() {{
+    update3d = function() {
+      if (!svg3 || svg3.closest('.fp-3d-pane').style.display === 'none') return;
       cam3();
-      var anySelected = selSet.size > 0;
+      var anySelected = selected.size > 0;
       var fill = (mode3 === 'fill');
-      // Forward (camera) direction, for flat shading + sub-surface depth bias.
       var fwd = [Math.cos(el3) * Math.cos(az3), Math.cos(el3) * Math.sin(az3), Math.sin(el3)];
 
-      // ---- context wireframe (hidden in filled mode) ----
-      for (var i = 0; i < ctx3Segs.length; i++) {{
+      for (var i = 0; i < ctx3Segs.length; i++) {
         var seg = ctx3Segs[i], ln = gCtx3.children[i];
-        if (fill) {{ ln.style.display = 'none'; continue; }}
+        if (fill) { ln.style.display = 'none'; continue; }
         ln.style.display = '';
-        ln.setAttribute('stroke-opacity', (anySelected && !selSet.has(seg.cid)) ? '0.07' : '0.35');
+        ln.setAttribute('stroke-opacity', (anySelected && !selected.has(seg.cid)) ? '0.07' : '0.35');
         var a = seg.a, b = seg.b;
-        ln.setAttribute('x1', px3(a[0],a[1],a[2]).toFixed(1));
-        ln.setAttribute('y1', py3(a[0],a[1],a[2]).toFixed(1));
-        ln.setAttribute('x2', px3(b[0],b[1],b[2]).toFixed(1));
-        ln.setAttribute('y2', py3(b[0],b[1],b[2]).toFixed(1));
-      }}
+        ln.setAttribute('x1', px3(a[0], a[1], a[2]).toFixed(1));
+        ln.setAttribute('y1', py3(a[0], a[1], a[2]).toFixed(1));
+        ln.setAttribute('x2', px3(b[0], b[1], b[2]).toFixed(1));
+        ln.setAttribute('y2', py3(b[0], b[1], b[2]).toFixed(1));
+      }
 
-      // ---- filled solids (single depth-sorted layer in gSel3) ----
       while (gSel3.firstChild) gSel3.removeChild(gSel3.firstChild);
       while (gSub3.firstChild) gSub3.removeChild(gSub3.firstChild);
-
-      // Wire mode: only the selected spaces get solids. Filled mode: the whole
-      // building's exterior envelope (+ glazing); selection emphasizes, the
-      // rest fades. Interior partitions/slabs are skipped so it reads as a
-      // building shell rather than a box of boxes.
       if (!fill && !anySelected) return;
-      var cids = fill ? Object.keys(data3d.spaces) : Array.from(selSet);
-      var single = selSet.size === 1;
+      var cids = fill ? Object.keys(data3d.spaces) : Array.from(selected);
+      var single = selected.size === 1;
 
       var items = [];
-      cids.forEach(function(cid) {{
-        var isSel = selSet.has(cid);
-        (data3d.spaces[cid] || []).forEach(function(surf) {{
+      cids.forEach(function(cid) {
+        var isSel = selected.has(cid);
+        (data3d.spaces[cid] || []).forEach(function(surf) {
           var ext = EXT_BC[surf.bc] || surf.t === 'roofceiling' || surf.t === 'roof';
           var n = normal3(surf.v);
-          // Signed: >0 faces the camera, <0 faces away. OpenStudio normals point
-          // out of the space, so this is a real outward/inward test.
-          var signed = n[0]*fwd[0] + n[1]*fwd[1] + n[2]*fwd[2];
-          var shade = 0.5 + 0.5 * Math.abs(signed);  // flat headlight shading
-
-          // Decide whether & how to draw this surface.
+          var signed = n[0] * fwd[0] + n[1] * fwd[1] + n[2] * fwd[2];
+          var shade = 0.5 + 0.5 * Math.abs(signed);
           var draw = false, sAlpha = 1.0, cull = false;
-          if (fill) {{
-            if (isSel) {{ draw = true; sAlpha = 0.95; }}            // selection: show all faces
-            else if (anySelected) {{ draw = ext; sAlpha = 0.07; cull = true; }}
-            else {{ draw = ext; sAlpha = (surf.t === 'floor') ? 0.9 : 1.0; cull = true; }}
-          }} else {{
-            draw = isSel; sAlpha = 0.5;       // wire mode highlight
-          }}
-          // Backface culling: for the opaque envelope, draw only camera-facing
-          // faces. This is what keeps occlusion stable while orbiting (no more
-          // big walls sorting over small front elements like overhang soffits).
-          if (draw && cull && signed <= 0) return;  // skips this surface AND its glazing
-
-          if (draw) {{
+          if (fill) {
+            if (isSel) { draw = true; sAlpha = 0.95; }
+            else if (anySelected) { draw = ext; sAlpha = 0.07; cull = true; }
+            else { draw = ext; sAlpha = (surf.t === 'floor') ? 0.9 : 1.0; cull = true; }
+          } else {
+            draw = isSel; sAlpha = 0.5;
+          }
+          if (draw && cull && signed <= 0) return;
+          if (draw) {
             var base = SURF_RGB[surf.t] || [188, 196, 208];
             var f = rgbaShade(base, shade, sAlpha);
             var s = isSel ? 'rgba(96,165,250,0.95)'
-                          : rgbaShade(base, shade * 0.62, Math.min(1, sAlpha + 0.0));
-            items.push({{v: surf.v, fill: f, stroke: s, sw: isSel ? 1.5 : 0.5,
-                         dep: depth3(surf.v)}});
-          }}
-
-          // Glazing & doors: shown for the envelope (filled, nothing selected),
-          // for selected spaces, and for a single wire-mode selection.
+                          : rgbaShade(base, shade * 0.62, Math.min(1, sAlpha));
+            items.push({ v: surf.v, fill: f, stroke: s, sw: isSel ? 1.5 : 0.5,
+                         dep: depth3(surf.v) });
+          }
           var showSub = (fill && (isSel || !anySelected)) || (!fill && single && isSel);
-          if (showSub && (isSel || ext)) {{
-            (surf.s || []).forEach(function(ss) {{
+          if (showSub && (isSel || ext)) {
+            (surf.s || []).forEach(function(ss) {
               var base = SUB_RGB[ss.t] || [125, 205, 238];
               var a = (anySelected && !isSel) ? 0.16 : 0.78;
-              items.push({{
+              items.push({
                 v: ss.v,
                 fill: rgbaShade(base, 0.9 + 0.1 * Math.abs(signed), a),
                 stroke: rgbaShade(base, 0.7, Math.min(1, a + 0.22)),
                 sw: 1.1,
-                dep: depth3(ss.v) + 0.05   // bias toward camera so it sits on its wall
-              }});
-            }});
-          }}
-        }});
-      }});
+                dep: depth3(ss.v) + 0.05
+              });
+            });
+          }
+        });
+      });
 
-      // Painter's algorithm: far → near. With backface culling the remaining
-      // (camera-facing) envelope faces rarely overlap, so this is stable.
-      items.sort(function(a, b) {{ return a.dep - b.dep; }});
-      items.forEach(function(it) {{
+      items.sort(function(a, b) { return a.dep - b.dep; });
+      items.forEach(function(it) {
         gSel3.appendChild(mkPoly3(it.v, it.fill, it.stroke, it.sw));
-      }});
-    }};
+      });
+    };
 
-    // ---- 3D mouse interaction ----
     var drag3 = null;
-    svg3.addEventListener('mousedown', function(ev) {{
+    svg3.addEventListener('mousedown', function(ev) {
       ev.preventDefault();
-      drag3 = {{x: ev.clientX, y: ev.clientY, az: az3, el: el3,
-                px: panX3, py: panY3, pan: ev.button === 2 || ev.shiftKey}};
+      drag3 = { x: ev.clientX, y: ev.clientY, az: az3, el: el3,
+                px: panX3, py: panY3, pan: ev.button === 2 || ev.shiftKey };
       svg3.classList.add('drag3');
-    }});
-    window.addEventListener('mousemove', function(ev) {{
+    });
+    window.addEventListener('mousemove', function(ev) {
       if (!drag3) return;
       var dx = ev.clientX - drag3.x, dy = ev.clientY - drag3.y;
-      if (drag3.pan) {{ panX3 = drag3.px + dx; panY3 = drag3.py + dy; }}
-      else {{
+      if (drag3.pan) { panX3 = drag3.px + dx; panY3 = drag3.py + dy; }
+      else {
         az3 = drag3.az + dx * 0.008;
         el3 = Math.max(-1.45, Math.min(1.55, drag3.el + dy * 0.008));
-      }}
+      }
       update3d();
-    }});
-    window.addEventListener('mouseup', function() {{ drag3 = null; svg3.classList.remove('drag3'); }});
-    svg3.addEventListener('contextmenu', function(ev) {{ ev.preventDefault(); }});
-    svg3.addEventListener('wheel', function(ev) {{
+    });
+    window.addEventListener('mouseup', function() { drag3 = null; svg3.classList.remove('drag3'); });
+    svg3.addEventListener('contextmenu', function(ev) { ev.preventDefault(); });
+    svg3.addEventListener('wheel', function(ev) {
       ev.preventDefault();
       zoom3 = Math.max(0.1, Math.min(30, zoom3 * (ev.deltaY < 0 ? 1.12 : 1 / 1.12)));
       update3d();
-    }}, {{passive: false}});
+    }, { passive: false });
 
-    // ---- 3D view presets ----
-    var presets3 = {{iso: [-1.05, 0.42], top: [-1.5708, 1.55], front: [-1.5708, 0.0], side: [0.0, 0.0]}};
-    root.querySelectorAll('[data-v3]').forEach(function(b) {{
-      b.onclick = function() {{
+    var presets3 = { iso: [-1.05, 0.42], top: [-1.5708, 1.55], front: [-1.5708, 0.0], side: [0.0, 0.0] };
+    root.querySelectorAll('[data-v3]').forEach(function(b) {
+      b.onclick = function() {
         var v = b.getAttribute('data-v3');
-        if (v === 'fit') {{ zoom3 = 1; panX3 = 0; panY3 = 0; }}
-        else if (presets3[v]) {{
+        if (v === 'fit') { zoom3 = 1; panX3 = 0; panY3 = 0; }
+        else if (presets3[v]) {
           az3 = presets3[v][0]; el3 = presets3[v][1];
-          root.querySelectorAll('[data-v3]:not([data-v3="fit"])').forEach(function(o) {{
+          root.querySelectorAll('[data-v3]:not([data-v3="fit"])').forEach(function(o) {
             o.classList.toggle('active', o === b);
-          }});
-        }}
+          });
+        }
         update3d();
-      }};
-    }});
-
-    // ---- wireframe / filled mode ----
-    root.querySelectorAll('[data-m3]').forEach(function(b) {{
-      b.onclick = function() {{
+      };
+    });
+    root.querySelectorAll('[data-m3]').forEach(function(b) {
+      b.onclick = function() {
         mode3 = b.getAttribute('data-m3');
-        root.querySelectorAll('[data-m3]').forEach(function(o) {{
+        root.querySelectorAll('[data-m3]').forEach(function(o) {
           o.classList.toggle('active', o === b);
-        }});
+        });
         update3d();
-      }};
-    }});
+      };
+    });
+  }
 
-    // ---- 2D / 3D tab switching ----
-    var pane2d = root.querySelector('.fp-2d-pane');
-    var pane3d = root.querySelector('.fp-3d-pane');
-    root.querySelectorAll('.fp-view-tab').forEach(function(btn) {{
-      btn.onclick = function() {{
-        root.querySelectorAll('.fp-view-tab').forEach(function(b) {{ b.classList.remove('active'); }});
-        btn.classList.add('active');
-        var is3d = btn.getAttribute('data-view') === '3d';
-        pane2d.style.display = is3d ? 'none' : '';
-        pane3d.style.display = is3d ? '' : 'none';
-        if (is3d) update3d();
-      }};
-    }});
+  // ---------- 2D / 3D tab switching ----------
+  var pane2d = root.querySelector('.fp-2d-pane');
+  var pane3d = root.querySelector('.fp-3d-pane');
+  root.querySelectorAll('.fp-view-tab').forEach(function(btn) {
+    btn.onclick = function() {
+      root.querySelectorAll('.fp-view-tab').forEach(function(b) { b.classList.remove('active'); });
+      btn.classList.add('active');
+      var is3d = btn.getAttribute('data-view') === '3d';
+      if (pane2d) pane2d.style.display = is3d ? 'none' : '';
+      if (pane3d) pane3d.style.display = is3d ? '' : 'none';
+      if (is3d) update3d();
+    };
+  });
 
-    // Initial draw (populates wireframe context; nothing selected yet)
-    update3d();
-  }}
-
-}})();
+  // ---------- init ----------
+  // Match the viewBox to the stage's real pixel aspect, then fit the first
+  // level. requestAnimationFrame so the layout has settled and clientWidth is
+  // accurate inside notebook output cells.
+  function init() {
+    var w = stage.clientWidth || 900, h = stage.clientHeight || 580;
+    svg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
+    var first = root.querySelector('.fp-levels button');
+    setLevel(first ? first.getAttribute('data-lv') : '', { fit: false });
+    recolor('type', '');
+    fitContent(false);
+  }
+  if (stage.clientWidth) init();
+  else requestAnimationFrame(init);
+}
+export default { render };
 """
 
 
@@ -1685,73 +1728,61 @@ class FloorPlan2D:
         model: FloorPlanModel,
         title: str = "Floor Plan",
         theme: str = "dark",
-        os_model=None,
-        path: str | None = None,
+        base_dir: "Path | str | None" = None,
         property_dict: dict[str, list] | None = None,
     ):
         self.model = model
         self.title = title
         self.theme = theme if theme in THEMES else "dark"
-        self.os_model = os_model      # raw openstudio.model.Model, for assignment
-        self.path = path              # source .osm path, for "Update .osm"
-        # {name: [allowed values]} pre-declared editable additional properties.
-        # Each surfaces under "Color by → Additional Property"; a dedicated
-        # per-space dropdown UI is a planned follow-up (today the right-hand
-        # Assign control already writes additional properties).
-        self.property_dict: dict[str, list[str]] = {}
+        self._base_dir = Path(base_dir) if base_dir is not None else None
+        # PDF overlays keyed by level, loaded from the shared ./overlay/ folder.
+        self._overlays = _load_overlays(self._base_dir)
+        self._widget: Any = None     # anywidget view, set by _make_floorplan_widget
+        # Editable additional properties: {name: [allowed values]}. Each gets a
+        # dropdown in the inspector; picking a value writes it back to the space.
+        self._editable_props: dict[str, list[str]] = {}
         for name, values in (property_dict or {}).items():
-            self.property_dict[name] = [str(v) for v in values]
-        for name in self.property_dict:
+            self._editable_props[name] = [str(v) for v in values]
+        # cid -> raw openstudio Space, for writing assigned values back.
+        self._raw_by_cid = {sp.cid: sp.raw for sp in model.spaces}
+        # Editable property names show up in "Color by → Additional Property"
+        # even before any space has been assigned a value.
+        for name in self._editable_props:
             if name not in model.additional_prop_names:
                 model.additional_prop_names.append(name)
         model.additional_prop_names.sort()
 
-    def _register_store(self, wid: str) -> None:
-        """Register this viewer's model + {cid: raw Space} for live assignment."""
-        if self.os_model is None:
+    def show(self) -> None:
+        """Display the interactive floor plan (anywidget when available)."""
+        try:
+            from IPython.display import display
+        except ImportError:
+            print(self._repr_html_())
             return
-        spaces = {sp.cid: sp.raw for sp in self.model.spaces if sp.raw is not None}
-        _FP_STORE[wid] = {"model": self.os_model, "spaces": spaces, "path": self.path}
+        if not self.model.spaces:
+            from IPython.display import HTML
+            display(HTML(self._repr_html_()))
+            return
+        widget = _make_floorplan_widget(self)
+        if widget is None:                       # anywidget missing → static view
+            from IPython.display import HTML
+            display(HTML(self._repr_html_()))
+            return
+        display(widget)
 
     def _repr_mimebundle_(self, include=None, exclude=None):
+        # Displaying the object directly renders the interactive widget so PDF
+        # overlay upload/edit work; falls back to static HTML without anywidget.
+        if self.model.spaces:
+            widget = _make_floorplan_widget(self)
+            if widget is not None:
+                return widget._repr_mimebundle_(include=include, exclude=exclude)
         return {"text/html": self._repr_html_()}
 
-    def _build_3d_payload(self) -> dict:
-        """Build the 3D JSON payload: centered coords, radius, per-space surfaces."""
-        all_pts: list[list[float]] = []
-        for sp in self.model.spaces:
-            for surf in sp.surfaces_3d:
-                all_pts.extend(surf["v"])
-                for ss in surf["s"]:
-                    all_pts.extend(ss["v"])
-        if not all_pts:
-            return {"radius": 1.0, "spaces": {}}
-        xs = [p[0] for p in all_pts]
-        ys = [p[1] for p in all_pts]
-        zs = [p[2] for p in all_pts]
-        cx = (min(xs) + max(xs)) / 2
-        cy = (min(ys) + max(ys)) / 2
-        cz = (min(zs) + max(zs)) / 2
-        radius = max(max(xs)-min(xs), max(ys)-min(ys), max(zs)-min(zs), 1.0) / 2
-
-        def shift(v: list[float]) -> list[float]:
-            return [round(v[0]-cx, 3), round(v[1]-cy, 3), round(v[2]-cz, 3)]
-
-        spaces: dict[str, list] = {}
-        for sp in self.model.spaces:
-            surfs = []
-            for surf in sp.surfaces_3d:
-                subs = [{"t": ss["t"], "v": [shift(p) for p in ss["v"]]}
-                        for ss in surf["s"]]
-                surfs.append({
-                    "t": surf["t"],
-                    "bc": surf.get("bc", ""),
-                    "v": [shift(p) for p in surf["v"]],
-                    "s": subs,
-                })
-            if surfs:
-                spaces[sp.cid] = surfs
-        return {"radius": round(radius, 3), "spaces": spaces}
+    def _send_to_js(self, payload: dict) -> None:
+        """Push one message to the viewer JS over the anywidget comm."""
+        if self._widget is not None:
+            self._widget.send(payload)
 
     def _svg(self) -> tuple[str, dict]:
         m = self.model
@@ -1780,7 +1811,6 @@ class FloorPlan2D:
                 "heating_plant": sp.heating_plant,
                 "cooling_plant": sp.cooling_plant,
                 "construction_set": sp.construction_set,
-                "outdoor_air": sp.outdoor_air,
                 "additional_props": sp.additional_props,
             }
             parts: list[str] = []
@@ -1808,7 +1838,7 @@ class FloorPlan2D:
             f'<svg class="fp-svg" viewBox="0 0 {w:.3f} {h:.3f}" '
             f'preserveAspectRatio="xMidYMid meet" '
             f'xmlns="http://www.w3.org/2000/svg">'
-            f'<g class="fp-vp">{level_gs}</g></svg>'
+            f'<g class="fp-vp">{level_gs}<g class="fp-ov-layer"></g></g></svg>'
         )
         return svg, info
 
@@ -1842,78 +1872,253 @@ class FloorPlan2D:
         parts.append('<div class="fp-noresults">No spaces match.</div>')
         return "".join(parts)
 
-    def _space_type_list(self) -> str:
-        """The left sidebar's space-type rows (one per distinct type used)."""
-        counts: dict[str, int] = {}
-        for sp in self.model.spaces:
-            counts[sp.space_type] = counts.get(sp.space_type, 0) + 1
+    # ---- PDF overlays ------------------------------------------------------ #
 
-        parts: list[str] = []
-        for tname in sorted(counts, key=str.lower):
-            n = counts[tname]
-            parts.append(
-                f'<div class="fp-row fp-trow" data-type="{_esc(tname)}">'
-                f'<span class="sw"></span>'
-                f'<span class="meta"><span class="nm" title="{_esc(tname)}">'
-                f'{_esc(tname)}</span>'
-                f'<span class="sub">{n} space{"s" if n != 1 else ""}</span>'
-                f'</span></div>'
-            )
-        parts.append('<div class="fp-noresults">No space types match.</div>')
-        return "".join(parts)
+    def _find_overlay(self, level: str, overlay_id: str) -> dict[str, Any] | None:
+        for entry in self._overlays.get(level, []):
+            if entry.get("id") == overlay_id:
+                return entry
+        return None
 
-    def _repr_html_(self) -> str:
-        m = self.model
-        wid = "osm-fp-" + uuid.uuid4().hex
-        self._register_store(wid)
-        tokens = THEMES[self.theme]
-        css = _CSS.format(wid=wid, **tokens)
-        js = _JS.format(
-            wid=wid,
-            palette_json=json.dumps(_PALETTE),
-            none_color=tokens["none_color"],
+    def _overlay_entry_payload(self, entry: dict[str, Any]) -> dict | None:
+        """Render one overlay entry to a data URI + transform, or None."""
+        if not entry.get("pdf_file"):
+            return None
+        result = _render_overlay_png_b64(
+            _overlay_dir(self._base_dir) / entry["pdf_file"],
+            int(entry.get("page_index", 0)),
+            float(entry.get("dpi", 150.0)),
         )
+        if result is None:
+            return None
+        uri, page_index, page_count = result
+        entry["page_index"] = page_index           # persist the clamped page
+        return {
+            "id": entry["id"],
+            "filename": entry.get("filename", ""),
+            "uri": uri,
+            "page_index": page_index,
+            "page_count": page_count,
+            "offset_x": float(entry.get("offset_x", 0.0)),
+            "offset_y": float(entry.get("offset_y", 0.0)),
+            "scale_x": float(entry.get("scale_x", entry.get("scale", 1.0))),
+            "scale_y": float(entry.get("scale_y", entry.get("scale", 1.0))),
+            "rotation": float(entry.get("rotation", 0.0)),
+            "opacity": float(entry.get("opacity", 0.55)),
+            "locked": bool(entry.get("locked", False)),
+        }
 
-        if not m.spaces:
-            return (
-                f'<div id="{wid}"><style>{css}</style>'
-                f'<div class="fp-empty">No spaces with floor geometry were '
-                f'found in this model.</div></div>'
-            )
+    def _overlay_js_payload(self, level: str) -> list[dict]:
+        out = []
+        for entry in self._overlays.get(level, []):
+            payload = self._overlay_entry_payload(entry)
+            if payload is not None:
+                out.append(payload)
+        return out
 
-        svg, info = self._svg()
-        payload = json.dumps(info, ensure_ascii=False).replace("</", "<\\/")
-        meta_payload = json.dumps(
-            {
-                "additional_prop_names": m.additional_prop_names,
-                "all_space_types": m.all_space_types,
-                "all_construction_sets": m.all_construction_sets,
-                "all_outdoor_air": m.all_outdoor_air,
-                "viewer_id": wid,
-                "assignable": self.os_model is not None,
-            },
-            ensure_ascii=False,
-        ).replace("</", "<\\/")
-        payload3d = json.dumps(
-            self._build_3d_payload(), ensure_ascii=False
-        ).replace("</", "<\\/")
+    def _apply_overlay_upload(self, msg: dict) -> None:
+        """Save a PDF uploaded from the GUI and append it to the level."""
+        level = msg.get("level") or (self.model.levels[0] if self.model.levels else "Level 1")
+        data_b64 = msg.get("data_b64") or ""
+        try:
+            raw = base64.b64decode(data_b64.split(",")[-1])
+        except Exception:
+            self._send_to_js({"kind": "overlay_error", "level": level,
+                              "error": "Could not decode the uploaded PDF."})
+            return
+        overlay_id = "ov" + uuid.uuid4().hex[:8]
+        dest_name = f"{_safe_file_name(level)}_{overlay_id}.pdf"
+        try:
+            (_overlay_dir(self._base_dir) / dest_name).write_bytes(raw)
+        except OSError as exc:
+            self._send_to_js({"kind": "overlay_error", "level": level,
+                              "error": f"Could not save PDF: {exc}"})
+            return
+        try:
+            page_index = max(0, int(msg.get("page", 1)) - 1)
+        except (TypeError, ValueError):
+            page_index = 0
+        entry = _normalize_overlay({
+            "id": overlay_id, "pdf_file": dest_name,
+            "filename": msg.get("filename", dest_name), "page_index": page_index,
+        })
+        self._overlays.setdefault(level, []).append(entry)
+        _save_overlays(self._overlays, self._base_dir)
+        payload = self._overlay_entry_payload(entry)
+        if payload is None:
+            self._send_to_js({"kind": "overlay_error", "level": level,
+                              "error": "Saved, but rendering needs PyMuPDF — `pip install PyMuPDF`."})
+            return
+        payload.update({"kind": "overlay", "level": level})
+        self._send_to_js(payload)
 
+    def _apply_overlay_page(self, msg: dict) -> None:
+        """Re-render an existing overlay at a different page (1-based from GUI)."""
+        level = msg.get("level")
+        entry = self._find_overlay(level, msg.get("overlay_id", ""))
+        if entry is None:
+            return
+        try:
+            entry["page_index"] = max(0, int(msg.get("page", 1)) - 1)
+        except (TypeError, ValueError):
+            entry["page_index"] = 0
+        payload = self._overlay_entry_payload(entry)
+        _save_overlays(self._overlays, self._base_dir)
+        if payload is None:
+            self._send_to_js({"kind": "overlay_error", "level": level,
+                              "error": "Could not render that page."})
+            return
+        payload.update({"kind": "overlay_update", "level": level})
+        self._send_to_js(payload)
+
+    def _apply_overlay_remove(self, msg: dict) -> None:
+        """Remove one overlay (by id) from a level — file + mapping."""
+        level = msg.get("level")
+        overlay_id = msg.get("overlay_id")
+        entries = self._overlays.get(level, [])
+        kept, removed = [], None
+        for entry in entries:
+            if entry.get("id") == overlay_id:
+                removed = entry
+            else:
+                kept.append(entry)
+        if removed is not None:
+            self._overlays[level] = kept
+            if not kept:
+                self._overlays.pop(level, None)
+            f = _overlay_dir(self._base_dir) / removed.get("pdf_file", "")
+            if removed.get("pdf_file") and f.exists():
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+            _save_overlays(self._overlays, self._base_dir)
+        self._send_to_js({"kind": "overlay_removed", "level": level, "overlay_id": overlay_id})
+
+    def _apply_overlay_save(self, msg: dict) -> None:
+        """Persist alignment / lock edits (offset, scale, opacity, locked)."""
+        overlays = msg.get("overlays")
+        if not isinstance(overlays, dict):
+            return
+        for level, entries in overlays.items():
+            for cfg in (entries or []):
+                target = self._find_overlay(level, cfg.get("id", ""))
+                if target is None:
+                    continue
+                for key in ("offset_x", "offset_y", "scale_x", "scale_y", "rotation", "opacity"):
+                    if key in cfg:
+                        target[key] = float(cfg[key])
+                if "locked" in cfg:
+                    target["locked"] = bool(cfg["locked"])
+        _save_overlays(self._overlays, self._base_dir)
+
+    # ---- editable additional properties ----------------------------------- #
+
+    def _apply_set_prop(self, msg: dict) -> None:
+        """Write a GUI-assigned additional property back to the space.
+
+        An empty value resets (clears) the feature. The in-memory model is kept
+        in sync so a later re-render shows the assignment.
+        """
+        cid = msg.get("cid")
+        name = msg.get("name")
+        value = msg.get("value", "")
+        if not cid or not name:
+            return
+        raw = self._raw_by_cid.get(cid)
+        if raw is None:
+            return
+        try:
+            props = raw.additionalProperties()
+            if value == "":
+                props.resetFeature(name)
+            else:
+                props.setFeature(name, str(value))
+        except Exception:
+            return
+        # Mirror the change into the extracted model so re-renders stay current.
+        for sp in self.model.spaces:
+            if sp.cid == cid:
+                if value == "":
+                    sp.additional_props.pop(name, None)
+                else:
+                    sp.additional_props[name] = str(value)
+                break
+
+    # ---- payload / markup -------------------------------------------------- #
+
+    def _build_3d_payload(self) -> dict:
+        """3D JSON payload: centered coords, radius, per-space surfaces."""
+        all_pts: list[list[float]] = []
+        for sp in self.model.spaces:
+            for surf in sp.surfaces_3d:
+                all_pts.extend(surf["v"])
+                for ss in surf["s"]:
+                    all_pts.extend(ss["v"])
+        if not all_pts:
+            return {"radius": 1.0, "spaces": {}}
+        xs = [p[0] for p in all_pts]
+        ys = [p[1] for p in all_pts]
+        zs = [p[2] for p in all_pts]
+        cx = (min(xs) + max(xs)) / 2
+        cy = (min(ys) + max(ys)) / 2
+        cz = (min(zs) + max(zs)) / 2
+        radius = max(max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs), 1.0) / 2
+
+        def shift(v: list[float]) -> list[float]:
+            return [round(v[0] - cx, 3), round(v[1] - cy, 3), round(v[2] - cz, 3)]
+
+        spaces: dict[str, list] = {}
+        for sp in self.model.spaces:
+            surfs = []
+            for surf in sp.surfaces_3d:
+                subs = [{"t": ss["t"], "v": [shift(p) for p in ss["v"]]}
+                        for ss in surf["s"]]
+                surfs.append({
+                    "t": surf["t"],
+                    "bc": surf.get("bc", ""),
+                    "v": [shift(p) for p in surf["v"]],
+                    "s": subs,
+                })
+            if surfs:
+                spaces[sp.cid] = surfs
+        return {"radius": round(radius, 3), "spaces": spaces}
+
+    def _build_payload(self) -> dict:
+        """Everything the viewer JS needs, as one synced dict."""
+        m = self.model
+        _, info = self._svg()
+        minx, miny, maxx, maxy = _bounds(m.spaces)
+        overlays = {}
+        for level in m.levels:
+            rendered = self._overlay_js_payload(level)
+            if rendered:
+                overlays[level] = rendered
+        return {
+            "info": info,
+            "additional_prop_names": m.additional_prop_names,
+            "editable_props": self._editable_props,
+            "levels": list(m.levels),
+            "overlays": overlays,
+            "threed": self._build_3d_payload(),
+            "palette": _PALETTE,
+            "none_color": THEMES[self.theme]["none_color"],
+            "width": round((maxx - minx) or 1.0, 3),
+            "height": round((maxy - miny) or 1.0, 3),
+        }
+
+    def _inner_html(self) -> str:
+        """Toolbar + body markup (anywidget injects this into ``el``)."""
+        m = self.model
+        svg, _ = self._svg()
         level_btns = "".join(
             f'<button data-lv="{_esc(lv)}">{_esc(lv)}</button>' for lv in m.levels
         )
         prop_select_style = "" if m.additional_prop_names else ' style="display:none"'
         n = len(m.spaces)
-
         return f"""
-<div id="{wid}">
-  <style>{css}</style>
   <div class="fp-top">
     <span class="fp-title">{_esc(self.title)}<span class="fp-count">{n} space{'s' if n != 1 else ''}</span></span>
-    <span class="fp-savebar">
-      <span class="fp-pending"></span>
-      <button class="fp-save-btn" title="Apply staged assignments to the model and write the .osm">⤓ Update .osm</button>
-      <button class="fp-revert-btn" title="Discard staged assignments">Revert</button>
-    </span>
     <div class="fp-view-tabs">
       <button class="fp-view-tab active" data-view="2d">2D</button>
       <button class="fp-view-tab" data-view="3d">3D</button>
@@ -1926,34 +2131,30 @@ class FloorPlan2D:
         <option value="heating_plant">Heating Plant</option>
         <option value="cooling_plant">Cooling Plant</option>
         <option value="construction_set">Construction Set</option>
-        <option value="outdoor_air">Outdoor Air</option>
         <option value="additional_props">Additional Property</option>
         <option value="zone">Thermal Zone</option>
       </select>
       <select class="fp-prop-select"{prop_select_style}></select>
     </span>
     <label class="fp-switch"><input type="checkbox" class="fp-labels"> Labels</label>
+    <label class="fp-switch fp-ov-switch" style="display:none"><input type="checkbox" class="fp-ov-show" checked> Overlay</label>
     <span class="fp-zoom">
       <button data-z="out" title="Zoom out">−</button><button data-z="fit" title="Fit view">Fit</button><button data-z="in" title="Zoom in">+</button>
     </span>
-    <span class="fp-sel-badge"></span>
-    <button class="fp-selectall-btn" title="Select every visible space (use the legend to hide types first)">Select all</button>
-    <button class="fp-copy-btn" disabled title="Select spaces to copy code">&lt;/&gt;</button>
   </div>
   <div class="fp-body">
     <div class="fp-side">
-      <div class="fp-listmode">
-        <button class="fp-lm-btn active" data-listmode="spaces">Spaces</button>
-        <button class="fp-lm-btn" data-listmode="types">Space Types</button>
-      </div>
       <div class="fp-search-wrap">
         <input class="fp-search" type="search" placeholder="Search spaces…">
+        <div class="fp-bulkbar">
+          <button class="fp-selall" title="Select every space currently listed (also: Shift-click a space)">Select filtered</button>
+          <button class="fp-selclear" title="Clear the current selection">Clear</button>
+          <span class="fp-selcount"></span>
+        </div>
       </div>
       <div class="fp-list fp-scroll">{self._space_list()}</div>
-      <div class="fp-typelist fp-scroll" style="display:none">{self._space_type_list()}</div>
     </div>
     <div class="fp-stage">
-      <div class="fp-toast">Copied!</div>
       <div class="fp-2d-pane">{svg}</div>
       <div class="fp-3d-pane" style="display:none">
         <svg class="fp-3d-svg" xmlns="http://www.w3.org/2000/svg"></svg>
@@ -1980,34 +2181,136 @@ class FloorPlan2D:
       <div class="fp-inspect fp-scroll">
         <span class="muted">Select a space in the list or plan to inspect it.</span>
       </div>
-      <div class="fp-assign-sec" style="display:none">
-        <div class="fp-sec-head"><span class="fp-assign-title">Assign Space Type</span></div>
-        <div class="fp-assign-body">
-          <select class="fp-assign-select"></select>
-          <input class="fp-assign-input" type="text" placeholder="value…" list="{wid}-vals" style="display:none">
-          <datalist id="{wid}-vals"></datalist>
-          <button class="fp-assign-btn" disabled>Select spaces first</button>
-        </div>
-      </div>
       <div class="fp-legend-sec">
         <div class="fp-sec-head"><span class="fp-legend-title">Space Types</span></div>
         <div class="fp-legend-body fp-scroll"></div>
       </div>
+      <div class="fp-ov-sec fp-collapsed">
+        <div class="fp-sec-head fp-ov-head"><span class="fp-ov-caret">▸</span> PDF Overlay <span class="fp-ov-level"></span></div>
+        <div class="fp-ov-body fp-scroll">
+          <div class="fp-ov-upload">
+            <label class="fp-ov-page-lbl" title="Page of the PDF to import">Pg
+              <input type="number" class="fp-ov-page-in" min="1" value="1"></label>
+            <button class="fp-ov-add" title="Add a PDF sheet to the current level">⬆ Add PDF</button>
+            <input type="file" class="fp-ov-file" accept="application/pdf,.pdf" style="display:none">
+          </div>
+          <div class="fp-ov-status">No overlay for this level.</div>
+          <div class="fp-ov-list"></div>
+          <div class="fp-ov-align" style="display:none">
+            <div class="fp-ov-editbar">
+              <button class="fp-ov-lock" title="Toggle editing for this overlay">🔒 Locked</button>
+              <span class="fp-ov-lockstate"></span>
+            </div>
+            <div class="fp-ov-edit" style="display:none">
+              <div class="fp-ov-pagebar">Page
+                <button data-pg="prev" title="Previous page">‹</button>
+                <input type="number" class="fp-ov-pagenum" min="1" value="1">
+                <button data-pg="next" title="Next page">›</button>
+                <span class="fp-ov-pagect"></span>
+              </div>
+              <label>Opacity <span class="fp-ov-opval"></span></label>
+              <input type="range" class="fp-ov-opacity" min="0" max="100" value="55">
+              <label>Width <span class="fp-ov-wval"></span></label>
+              <input type="range" class="fp-ov-scalex" min="10" max="400" value="100">
+              <label>Height <span class="fp-ov-hval"></span></label>
+              <input type="range" class="fp-ov-scaley" min="10" max="400" value="100">
+              <div class="fp-ov-rotate">Rotate
+                <button data-rot="-90" title="Rotate 90° counter-clockwise">↺ 90°</button>
+                <button data-rot="-15" title="Rotate 15° counter-clockwise">↺ 15°</button>
+                <button data-rot="-1" title="Rotate 1° counter-clockwise">↺ 1°</button>
+                <button data-rot="0" title="Reset rotation">0°</button>
+                <button data-rot="1" title="Rotate 1° clockwise">↻ 1°</button>
+                <button data-rot="15" title="Rotate 15° clockwise">↻ 15°</button>
+                <button data-rot="90" title="Rotate 90° clockwise">↻ 90°</button>
+              </div>
+              <div class="fp-ov-nudge">Nudge
+                <button data-n="left">←</button><button data-n="up">↑</button><button data-n="down">↓</button><button data-n="right">→</button>
+              </div>
+            </div>
+          </div>
+          <div class="fp-ov-hint">While Editing, drag the sheet on the plan to position it (or use Nudge / scale / rotate). Drawings live in <code>overlay/</code> beside the notebook — shared with the lighting take-off. Lock to prevent accidental moves.</div>
+        </div>
+      </div>
     </div>
   </div>
-  <script class="fp-data" type="application/json">{payload}</script>
-  <script class="fp-meta" type="application/json">{meta_payload}</script>
-  <script class="fp-data3d" type="application/json">{payload3d}</script>
-  <script>{js}</script>
-</div>
 """
+
+    def _repr_html_(self) -> str:
+        """Static (non-interactive) fallback for frontends without anywidget."""
+        wid = "osm-fp-" + uuid.uuid4().hex
+        css = _CSS.format(wid=wid, **THEMES[self.theme])
+        if not self.model.spaces:
+            return (
+                f'<div id="{wid}"><style>{css}</style>'
+                f'<div class="fp-empty">No spaces with floor geometry were '
+                f'found in this model.</div></div>'
+            )
+        return (
+            f'<div id="{wid}"><style>{css}</style>'
+            f'<div class="fp-empty">Interactive floor plan needs anywidget — '
+            f'<code>pip install anywidget</code>, then re-run.</div></div>'
+        )
+
+
+# --------------------------------------------------------------------------- #
+# anywidget host
+# --------------------------------------------------------------------------- #
+
+
+def _make_floorplan_widget(view: "FloorPlan2D"):
+    """Build the anywidget view, or None if anywidget is missing."""
+    try:
+        import anywidget
+        import traitlets
+    except ImportError:
+        print(
+            "osmosis: install anywidget for the interactive floor plan — "
+            "`pip install anywidget` (then restart the kernel)."
+        )
+        return None
+
+    wid_id = "osm-fp-" + uuid.uuid4().hex
+
+    class _FloorPlanWidget(anywidget.AnyWidget):
+        _esm = _ESM
+        _css = _CSS.format(wid=wid_id, **THEMES[view.theme])
+        payload = traitlets.Dict().tag(sync=True)
+        inner_html = traitlets.Unicode().tag(sync=True)
+        wid = traitlets.Unicode().tag(sync=True)
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self._view = view
+            self.on_msg(self._on_msg)
+
+        def _on_msg(self, _widget, content, _buffers):
+            kind = content.get("kind")
+            if kind == "fp_overlay":
+                self._view._apply_overlay_upload(content)
+            elif kind == "fp_overlay_page":
+                self._view._apply_overlay_page(content)
+            elif kind == "fp_overlay_remove":
+                self._view._apply_overlay_remove(content)
+            elif kind == "fp_overlay_save":
+                self._view._apply_overlay_save(content)
+            elif kind == "fp_set_prop":
+                self._view._apply_set_prop(content)
+
+    widget = _FloorPlanWidget(
+        payload=view._build_payload(),
+        inner_html=view._inner_html(),
+        wid=wid_id,
+    )
+    view._widget = widget
+    return widget
 
 
 def render_floor_plan(
-    model, title: str = "Floor Plan", theme: str = "dark", path: str | None = None,
+    model, title: str = "Floor Plan", theme: str = "dark",
+    base_dir: "Path | str | None" = None,
     property_dict: dict[str, list] | None = None,
 ) -> FloorPlan2D:
     return FloorPlan2D(
-        extract_floor_plan(model), title=title, theme=theme,
-        os_model=model, path=path, property_dict=property_dict,
+        extract_floor_plan(model), title=title, theme=theme, base_dir=base_dir,
+        property_dict=property_dict,
     )

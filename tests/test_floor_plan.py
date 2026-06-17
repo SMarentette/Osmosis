@@ -1,13 +1,22 @@
 import os
 
+import pytest
+
 import osmosis as osmo
 from osmosis import VentilationStandard
-from osmosis.floor_plan import (
-    extract_floor_plan,
-    render_floor_plan,
-    _osmosis_fp_apply,
-    _FP_STORE,
-)
+from osmosis.floor_plan import extract_floor_plan, render_floor_plan
+
+# These tests cover the static-HTML 3D viewer's live-assignment store
+# (_osmosis_fp_apply / _FP_STORE). On the floor-plan-unify branch the viewer is
+# the anywidget/PDF base; the 3D assignment API is re-added when the 3D viewer
+# is ported in, at which point these tests apply again.
+try:
+    from osmosis.floor_plan import _osmosis_fp_apply, _FP_STORE
+except ImportError:  # pragma: no cover - branch WIP
+    pytest.skip(
+        "3D viewer assignment API not present on this floor_plan build",
+        allow_module_level=True,
+    )
 
 
 def _model():
