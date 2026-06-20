@@ -24,8 +24,10 @@ if TYPE_CHECKING:
     from ._diagram_gallery import DiagramCollection
     from .standards.templates import SpaceTemplate, VentilationTemplate
     from .construction_set import DefaultConstructionSet
+    from .construction import Construction
     from .infiltration import InfiltrationStandard
     from .weather_file import WeatherFile
+    from .building import Building
 
 # Lets get_by_name(SomeWrapper, ...) be typed as returning SomeWrapper.
 _T = TypeVar("_T", bound=OsmObject)
@@ -47,6 +49,13 @@ class Model(OsmObject):
             model._path = str(path)
             return model
         raise ValueError(f"Could not load model from {path}")
+
+    @property
+    def building(self) -> "Building":
+        """The model's Building singleton, wrapped as a typed Building object."""
+        from .building import Building
+        from .registry import wrap
+        return wrap(self._os_obj.getBuilding())  # type: ignore[return-value]
 
     @property
     def name(self) -> str | None:
@@ -336,6 +345,54 @@ class Model(OsmObject):
             window_shgc=window_shgc,
             name=name,
         )
+
+    def add_opaque_construction(
+        self,
+        name: str,
+        *,
+        thermal_resistance: float,
+        roughness: str = "MediumRough",
+    ) -> "Construction":
+        """Create a single-layer massless opaque construction (SI thermal R).
+
+        Lower-level, per-surface SI counterpart to
+        :meth:`create_construction_set`. Returns the wrapped
+        :class:`~osmosis.construction.Construction`; call ``.assign_to(surface)``
+        to apply it. See :func:`osmosis.construction.add_opaque_construction`.
+        """
+        from .construction import add_opaque_construction
+
+        return add_opaque_construction(
+            self, name, thermal_resistance=thermal_resistance, roughness=roughness
+        )
+
+    def add_glazing_construction(
+        self,
+        name: str,
+        *,
+        u_factor: float,
+        shgc: float,
+    ) -> "Construction":
+        """Create a single-layer SimpleGlazing construction (SI U-factor).
+
+        Lower-level, per-sub-surface SI counterpart to
+        :meth:`create_construction_set`. Returns the wrapped
+        :class:`~osmosis.construction.Construction`; call ``.assign_to(sub)`` to
+        apply it. See :func:`osmosis.construction.add_glazing_construction`.
+        """
+        from .construction import add_glazing_construction
+
+        return add_glazing_construction(self, name, u_factor=u_factor, shgc=shgc)
+
+    def climate_zone_values(self) -> list[str]:
+        """Return the climate-zone string values declared on the model.
+
+        Reads ``ClimateZones.climateZones()`` and returns each zone's ``value()``
+        (e.g. ``"5"``, ``"7A"``), so callers can resolve a model's climate zone
+        without touching the OpenStudio SDK directly.
+        """
+        zones = self._os_obj.getClimateZones()
+        return [zone.value() for zone in zones.climateZones()]
 
     def set_infiltration_standard(
         self,

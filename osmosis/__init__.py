@@ -14,6 +14,11 @@ from .manager import ComponentManager
 from .space import Space
 from .space_type import SpaceType
 from .construction_set import DefaultConstructionSet
+from .construction import (
+    Construction,
+    add_glazing_construction,
+    add_opaque_construction,
+)
 from .thermal_zone import ThermalZone
 from .building_story import BuildingStory
 from .additional_properties import AdditionalProperties
@@ -64,7 +69,9 @@ from .curve_biquadratic import CurveBiquadratic
 from .coil_cooling_dx_single_speed import CoilCoolingDXSingleSpeed
 from .coil_heating_dx_single_speed import CoilHeatingDXSingleSpeed
 from .coil_heating_electric import CoilHeatingElectric
+from .building import Building
 from .water_coil import CoilCoolingWater, CoilHeatingWater
+from .water_use_connections import WaterUseConnections
 from .air_loop_hvac_unitary_system import AirLoopHVACUnitarySystem
 from .air_loop_hvac_dedicated_outdoor_air_system import (
     AirLoopHVACDedicatedOutdoorAirSystem,
@@ -102,6 +109,9 @@ __all__ = [
     "Space",
     "SpaceType",
     "DefaultConstructionSet",
+    "Construction",
+    "add_opaque_construction",
+    "add_glazing_construction",
     "ThermalZone",
     "BuildingStory",
     "AdditionalProperties",
@@ -149,8 +159,10 @@ __all__ = [
     "CoilCoolingDXSingleSpeed",
     "CoilHeatingDXSingleSpeed",
     "CoilHeatingElectric",
+    "Building",
     "CoilCoolingWater",
     "CoilHeatingWater",
+    "WaterUseConnections",
     "AirLoopHVACUnitarySystem",
     "AirLoopHVACDedicatedOutdoorAirSystem",
     "create_daily_schedule",
