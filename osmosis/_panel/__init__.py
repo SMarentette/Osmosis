@@ -85,6 +85,9 @@ class PanelApp:
         self.back_btn = None
         self.copy_btn = None
         self.copy_buffer = None
+        self.paste_btn = None
+        self.paste_buffer = None
+        self.paste_catcher = None
         self.save_btn = None
         self.revert_btn = None
         self.delete_btn = None
@@ -178,6 +181,35 @@ class PanelApp:
             """,
         )
 
+        # Paste: a hidden buffer the browser fills from the clipboard, watched in
+        # Python so the grid updates once the (async) clipboard read resolves. A
+        # leading nonce guarantees the value changes — so re-pasting identical
+        # clipboard contents still fires the watcher.
+        self.paste_buffer = pn.widgets.TextAreaInput(visible=False, height=0, width=0)
+        self.paste_buffer.param.watch(self._on_paste, "value")
+        self.paste_btn = pn.widgets.Button(
+            name="Paste Grid", button_type="light", width=100, align="center",
+        )
+        self.paste_btn.js_on_click(
+            args={"buf": self.paste_buffer},
+            code="""
+            const stamp = Date.now() + "\\u001f";
+            if (navigator.clipboard && navigator.clipboard.readText) {
+                navigator.clipboard.readText()
+                    .then(function(text) { buf.value = stamp + text; })
+                    .catch(function(err) { buf.value = stamp + "\\u0002" + err; });
+            } else {
+                buf.value = stamp + "\\u0002insecure-context";
+            }
+            """,
+        )
+
+        # Column paste-down: a single-line cell editor collapses Excel's newlines
+        # into spaces, so we catch the browser paste event directly (where the
+        # newline-delimited text is still intact) and fan it down the column.
+        self.paste_catcher = _build_paste_catcher(pn)
+        self.paste_catcher.param.watch(self._on_paste_down, "payload")
+
         self.save_btn = pn.widgets.Button(name="Save .osm", button_type="primary")
         self.revert_btn = pn.widgets.Button(name="Revert")
         self.delete_btn = pn.widgets.Button(name="Delete selected", button_type="danger")
@@ -210,6 +242,7 @@ class PanelApp:
             self.jump_btn,
             pn.Spacer(sizing_mode="stretch_width"),
             self.copy_btn,
+            self.paste_btn,
             self.save_btn,
             self.revert_btn,
             self.delete_btn,
@@ -227,7 +260,8 @@ class PanelApp:
         # in place leaves the frontend holding stale model refs → crashes).
         self._table_slot = 2
         self._content_col = pn.Column(
-            toolbar, self._status_bar, self.table, self.detail, self.copy_buffer,
+            toolbar, self._status_bar, self.table, self.detail,
+            self.copy_buffer, self.paste_buffer, self.paste_catcher,
             sizing_mode="stretch_width",
         )
         self._refresh_copy_buffer()
@@ -537,6 +571,142 @@ class PanelApp:
         self._toast(f"Copied {nrows} rows to clipboard — paste into Excel.",
                     alert_type="success")
 
+    # ------------------------------------------------------------------
+    # Paste from clipboard (round-trip from Excel)
+    # ------------------------------------------------------------------
+
+    def _on_paste(self, event):
+        """Watcher on the hidden paste buffer the browser fills from clipboard.
+
+        The buffer value is ``<nonce>\\x1f<clipboard text>``; ``\\x02`` after the
+        separator flags a clipboard-read failure reported by the browser.
+        """
+        raw = event.new or ""
+        sep = ""
+        if sep not in raw:
+            return
+        payload = raw.split(sep, 1)[1]
+        if payload.startswith(""):
+            self._toast(
+                "Couldn't read the clipboard. Allow clipboard access for this "
+                "page (and use https/localhost), then try again.",
+                alert_type="warning",
+            )
+            return
+        self._apply_paste(payload)
+
+    def _apply_paste(self, text: str):
+        if self.table is None:
+            return
+        df = self.table.value
+        cols = self._visible_columns()
+
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        lines = text.split("\n")
+        if lines and lines[-1] == "":      # Excel appends a trailing newline
+            lines = lines[:-1]
+        if not lines:
+            self._toast("Clipboard is empty — nothing to paste.", alert_type="warning")
+            return
+
+        # Drop the header row if it matches the grid's copied header. (Pasting a
+        # bare data block without a header is also accepted.)
+        titles = self.columns.get("titles", {})
+        expected_header = "\t".join(self._clean_cell(titles.get(c, c)) for c in cols)
+        if lines[0] == expected_header:
+            lines = lines[1:]
+
+        if len(lines) != len(df):
+            self._toast(
+                f"Paste size mismatch — clipboard has {len(lines)} data row(s), "
+                f"the grid has {len(df)}. No changes made.",
+                alert_type="warning",
+            )
+            return
+
+        ncols = len(cols)
+        rows = [line.split("\t") for line in lines]
+        if any(len(r) > ncols for r in rows):
+            self._toast(
+                f"Paste shape mismatch — clipboard has more than {ncols} column(s). "
+                "No changes made.",
+                alert_type="warning",
+            )
+            return
+
+        patches_by_col: dict[str, list[tuple[int, object]]] = {}
+        errors: list[str] = []
+        changed = 0
+        for irow, cells in enumerate(rows):
+            for cidx, col in enumerate(cols):
+                if not col.startswith("field_"):
+                    continue            # object_name / object_type are read-only
+                new_val = cells[cidx] if cidx < len(cells) else ""
+                current = self._clean_cell(df.iat[irow, df.columns.get_loc(col)])
+                if new_val == current:
+                    continue
+                field_index = int(col.removeprefix("field_"))
+                ok, err, display = self.writeback._set_cell(
+                    irow, col, field_index, new_val, df
+                )
+                if ok:
+                    patches_by_col.setdefault(col, []).append((irow, display))
+                    changed += 1
+                else:
+                    label = self.writeback._row_label(irow, df)
+                    errors.append(f"{label} [{titles.get(col, col)}]: {err}")
+
+        for col, updates in patches_by_col.items():
+            self._patch_cells(col, updates)
+        self._refresh_copy_buffer()
+
+        if errors:
+            head = errors[0] if len(errors) == 1 else f"{len(errors)} pasted cells rejected"
+            detail = "\n".join(f"- {e}" for e in errors)
+            note = f" {changed} other cell(s) updated." if changed else ""
+            self._show_error(f"**{head}**{note}\n\n{detail}")
+        elif changed:
+            self._toast(f"Pasted {changed} changed cell(s) into the grid.",
+                        alert_type="success")
+        else:
+            self._toast("Clipboard matched the grid — no values changed.",
+                        alert_type="primary")
+
+    @staticmethod
+    def _clean_cell(v) -> str:
+        s = "" if v is None else str(v)
+        return s.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+
+    def _on_paste_down(self, event):
+        """Browser paste over an editing cell — fill the column downward.
+
+        Payload is ``<nonce>\\x1f<field>\\x1f<row name>\\x1f<clipboard text>``,
+        set by the paste catcher when a multi-line value is pasted into a cell.
+        """
+        raw = event.new or ""
+        parts = raw.split("\x1f", 3)
+        if len(parts) < 4:
+            return
+        _, col, name, text = parts
+        if self.table is None or not col.startswith("field_"):
+            return
+
+        df = self.table.value
+        matches = list(df.index[df["object_name"] == name])
+        if not matches:
+            self._toast(
+                "Couldn't locate the pasted row — paste into a named object's "
+                "cell, or use Paste Grid for a full-grid paste.",
+                alert_type="warning",
+            )
+            return
+
+        written, rejected = self.writeback.paste_column(col, int(matches[0]), text)
+        # On rejection, paste_column already showed the error; don't clobber it.
+        if written and not rejected:
+            self._toast(f"Filled {written} row(s) down the column.",
+                        alert_type="success")
+
     def _revert_cell(self, irow: int, col: str, old):
         self._patch_cells(col, [(irow, old)])
 
@@ -603,3 +773,54 @@ class PanelApp:
 
     def _toast(self, msg: str, alert_type: str = "primary"):
         self._show_status(msg, alert_type)
+
+
+def _build_paste_catcher(pn):
+    """Invisible component that forwards Excel-style column pastes to Python.
+
+    A single document-level ``paste`` listener (installed once) inspects the
+    cell being edited: if a multi-line value is pasted, it grabs the raw
+    newline-delimited text — before the single-line ``<input>`` collapses the
+    newlines into spaces — together with the cell's field and the row's Name,
+    and writes them into ``payload``. The app watches ``payload`` and fills the
+    column downward from that row.
+    """
+    import param
+
+    class PasteCatcher(pn.reactive.ReactiveHTML):
+        payload = param.String(default="")
+
+        _template = '<div id="catcher" style="display:none"></div>'
+        _scripts = {
+            "render": r"""
+            const SEP = '';
+            if (!window.__osmosisPasteData) {
+                document.addEventListener('paste', function(e) {
+                    const d = window.__osmosisPasteData;
+                    if (!d) return;
+                    const active = document.activeElement;
+                    if (!active || !active.closest) return;
+                    const cell = active.closest('.tabulator-cell');
+                    if (!cell) return;
+                    const field = cell.getAttribute('tabulator-field');
+                    if (!field || field.indexOf('field_') !== 0) return;
+                    const cd = e.clipboardData || window.clipboardData;
+                    const text = cd ? cd.getData('text') : '';
+                    if (!text || !/[\r\n]/.test(text)) return;  // single value: native
+                    e.preventDefault();
+                    const row = cell.closest('.tabulator-row');
+                    let name = '';
+                    if (row) {
+                        const nc = row.querySelector(
+                            ".tabulator-cell[tabulator-field='object_name']");
+                        if (nc) name = nc.textContent;
+                    }
+                    d.payload = Date.now() + SEP + field + SEP + name + SEP + text;
+                    if (active.blur) active.blur();
+                }, true);
+            }
+            window.__osmosisPasteData = data;
+            """,
+        }
+
+    return PasteCatcher(width=0, height=0, margin=0)

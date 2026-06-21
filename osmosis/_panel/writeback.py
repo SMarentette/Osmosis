@@ -45,35 +45,53 @@ class WriteBack:
         self._report(errors)
 
     def _paste_down(self, event):
-        col = event.column
+        # Fallback path: only reached when a multi-line value arrives through
+        # on_edit (e.g. a textarea editor). Single-line input editors collapse
+        # newlines to spaces, so column paste-down is driven from the browser
+        # paste event via paste_column() instead.
+        self.paste_column(event.column, event.row, event.value, old_first=event.old)
+
+    def paste_column(self, col, start_row, text, *, old_first=None):
+        """Fill a column downward from ``start_row`` with newline-split ``text``.
+
+        One line per row until rows or lines run out; tab-separated extras are
+        ignored (single-column fill). Returns ``(rows_written, rows_rejected)``.
+        """
+        if self.app.table is None or not col.startswith("field_"):
+            return 0, 0
         field_index = int(col.removeprefix("field_"))
         df = self.app.table.value
 
-        text = event.value.replace("\r\n", "\n").replace("\r", "\n")
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
         lines = text.split("\n")
         if lines and lines[-1] == "":      # Excel appends a trailing newline
             lines = lines[:-1]
 
-        start = event.row
         errors: list[str] = []
         patches: list[tuple[int, object]] = []
+        written = 0
 
         for offset, raw in enumerate(lines):
-            irow = start + offset
+            irow = start_row + offset
             if irow >= len(df):
                 break
             cell = raw.split("\t")[0]      # single-column fill; ignore stray cols
             ok, err, display = self._set_cell(irow, col, field_index, cell, df)
             if ok:
                 patches.append((irow, display))
+                written += 1
             else:
                 errors.append(self._row_label(irow, df) + f": {err}")
-                # Revert: row 0 to its pre-paste value; others keep current.
-                old = event.old if irow == start else df.iat[irow, df.columns.get_loc(col)]
+                # Revert: the start row to its pre-paste value; others keep current.
+                old = (
+                    old_first if (irow == start_row and old_first is not None)
+                    else df.iat[irow, df.columns.get_loc(col)]
+                )
                 patches.append((irow, old))
 
         self.app._patch_cells(col, patches)
         self._report(errors)
+        return written, len(errors)
 
     def _set_cell(self, irow, col, field_index, raw, df):
         """Write one cell through the SDK. Returns (ok, error_or_None, display).
