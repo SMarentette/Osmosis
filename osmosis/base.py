@@ -16,6 +16,45 @@ if TYPE_CHECKING:
 _T = TypeVar("_T", bound="OsmObject")
 
 
+class _CastDescriptor:
+    """Dual-mode cast: supports both ``obj.cast(Space)`` and ``Space.cast(obj)``.
+
+    Instance form: ``obj.cast(Space)`` — returns *obj* typed as ``Space``;
+    raises ``TypeError`` when the types don't match.
+
+    Class form: ``Space.cast(obj)`` — Optional-aware; returns ``None`` when
+    *obj* is ``None``, otherwise returns *obj* typed as ``Space``.
+    """
+
+    def __get__(self, obj: "OsmObject | None", objtype: type | None = None):
+        if obj is None:
+            # Accessed on the class: Space.cast(target)
+            cls = objtype
+
+            def class_cast(target: "OsmObject | None"):
+                if target is None:
+                    return None
+                if not isinstance(target, cls):
+                    raise TypeError(
+                        f"{type(target).__name__!r} is not a {cls.__name__!r}"
+                    )
+                return target
+
+            return class_cast
+        else:
+            # Accessed on an instance: obj.cast(Space)
+            instance = obj
+
+            def instance_cast(cls: type):
+                if not isinstance(instance, cls):
+                    raise TypeError(
+                        f"{type(instance).__name__!r} is not a {cls.__name__!r}"
+                    )
+                return instance
+
+            return instance_cast
+
+
 class NameString(str):
     """String value that also supports SDK-style name() calls."""
 
@@ -73,11 +112,13 @@ class OsmObject:
         """Return the underlying SWIG object"""
         return self._os_obj
 
-    def cast(self, cls: type[_T]) -> _T:
-        """Return self typed as *cls*; raises TypeError when types don't match."""
-        if not isinstance(self, cls):
-            raise TypeError(f"{type(self).__name__!r} is not a {cls.__name__!r}")
-        return self
+    cast = _CastDescriptor()
+
+    if TYPE_CHECKING:
+        # Expose typed overloads for type checkers.
+        # Instance form: obj.cast(Space) → Space
+        # Class form:    Space.cast(obj) → Space | None  (Optional-aware)
+        def cast(self, cls: "type[_T]") -> "_T": ...  # type: ignore[misc]
 
     def add_to_node(self, node) -> "OsmObject":
         """Connect this component to a loop node. Returns self for chaining."""

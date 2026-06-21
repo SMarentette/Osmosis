@@ -3,7 +3,10 @@
 # Regenerate with:  python -m osmosis._gen_stubs
 
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar, overload
+
+from .base import OsmObject as _OsmObject
+_T = TypeVar("_T", bound=_OsmObject)
 
 from .air_loop import AirLoopHVAC
 from .plant_loop import PlantLoop
@@ -81,7 +84,13 @@ class Model:
     @property
     def air_loop_hvac_dedicated_outdoor_air_systems(self) -> DiagramCollection: ...
     def get_plant_loop_by_name(self, name: str) -> PlantLoop | None: ...
+    @overload
+    def get_by_name(self, object_type: type[_T], name: str, *, case_sensitive: bool = True) -> _T | None: ...
+    @overload
     def get_by_name(self, object_type: Any, name: str, *, case_sensitive: bool = True) -> OsmObject | None: ...
+    @overload
+    def require_by_name(self, object_type: type[_T], name: str, *, case_sensitive: bool = True) -> _T: ...
+    @overload
     def require_by_name(self, object_type: Any, name: str, *, case_sensitive: bool = True) -> OsmObject: ...
     def __getattr__(self, name: str) -> Any: ...
     @property

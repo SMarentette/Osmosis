@@ -119,7 +119,9 @@ class PanelApp:
             sizing_mode="stretch_width",
             margin=(0, 0, 4, 0),
         )
-        self.type_search.param.watch(self._filter_types, "value")
+        # Watch ``value_input`` (fires on every keystroke) rather than ``value``
+        # (only fires on Enter/blur) so the list filters live as the user types.
+        self.type_search.param.watch(self._filter_types, "value_input")
 
         self.type_select = pn.widgets.Select(
             name="",
@@ -342,8 +344,11 @@ class PanelApp:
 
     def _goto_type(self, opt: str, *, focus_handle: str | None = None):
         """Navigate the sidebar to a type option and optionally select a row."""
-        if self.type_search is not None and self.type_search.value:
+        if self.type_search is not None and (
+            self.type_search.value or self.type_search.value_input
+        ):
             self.type_search.value = ""
+            self.type_search.value_input = ""
         self.type_select.value = opt          # triggers _switch_type → _render
         if focus_handle:
             self._select_handle(focus_handle)
@@ -562,7 +567,7 @@ class PanelApp:
         self._all_type_options = options
         current = self.type_select.value
         # Re-apply the active search filter if any.
-        query = (self.type_search.value or "").strip().lower() if self.type_search else ""
+        query = self._search_query()
         filtered = [o for o in options if query in o.lower()] if query else options
         self.type_select.options = filtered
         if current not in filtered:
@@ -573,8 +578,15 @@ class PanelApp:
         self._sidebar_col.visible = not expanded
         self.sidebar_toggle.name = "▶" if expanded else "◀"
 
+    def _search_query(self) -> str:
+        """Current search text (live ``value_input``, falling back to ``value``)."""
+        if self.type_search is None:
+            return ""
+        text = self.type_search.value_input or self.type_search.value or ""
+        return text.strip().lower()
+
     def _filter_types(self, *_):
-        query = (self.type_search.value or "").strip().lower()
+        query = self._search_query()
         if query:
             filtered = [o for o in self._all_type_options if query in o.lower()]
         else:
@@ -582,7 +594,12 @@ class PanelApp:
         current = self.type_select.value
         self.type_select.options = filtered
         if filtered:
-            self.type_select.value = current if current in filtered else filtered[0]
+            # When a search is active, jump to the first match so typing navigates
+            # the list. When clearing the search, restore the previous selection.
+            if query:
+                self.type_select.value = filtered[0]
+            else:
+                self.type_select.value = current if current in filtered else filtered[0]
 
     def _toast(self, msg: str, alert_type: str = "primary"):
         self._show_status(msg, alert_type)
