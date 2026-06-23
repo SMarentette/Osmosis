@@ -88,6 +88,7 @@ class PanelApp:
         self.paste_btn = None
         self.paste_buffer = None
         self.paste_catcher = None
+        self.top_scroll = None
         self.save_btn = None
         self.revert_btn = None
         self.delete_btn = None
@@ -213,6 +214,10 @@ class PanelApp:
         self.paste_catcher = _build_paste_catcher(pn)
         self.paste_catcher.param.watch(self._on_paste_down, "payload")
 
+        # A horizontal scrollbar mirrored above the grid (Tabulator only puts
+        # one at the bottom of the body).
+        self.top_scroll = _build_top_scrollbar(pn)
+
         self.save_btn = pn.widgets.Button(name="Save .osm", button_type="primary")
         self.revert_btn = pn.widgets.Button(name="Revert")
         self.delete_btn = pn.widgets.Button(name="Delete selected", button_type="danger")
@@ -261,9 +266,9 @@ class PanelApp:
         # Keep a handle to the content column and the table's slot so we can
         # swap in a freshly built Tabulator on type switch (mutating columns
         # in place leaves the frontend holding stale model refs → crashes).
-        self._table_slot = 2
+        self._table_slot = 3
         self._content_col = pn.Column(
-            toolbar, self._status_bar, self.table, self.detail,
+            toolbar, self._status_bar, self.top_scroll, self.table, self.detail,
             self.copy_buffer, self.paste_buffer, self.paste_catcher,
             sizing_mode="stretch_width",
         )
@@ -833,3 +838,69 @@ def _build_paste_catcher(pn):
         }
 
     return PasteCatcher(width=0, height=0, margin=0)
+
+
+def _build_top_scrollbar(pn):
+    """A slim horizontal scrollbar that mirrors the grid's bottom one, on top.
+
+    Tabulator only renders its horizontal scrollbar at the bottom of the body,
+    so on a tall grid you must scroll all the way down to pan sideways. This
+    component sits just above the table and stays scroll-synced with the
+    Tabulator body (``.tabulator-tableholder``), in both directions. It re-binds
+    on every type switch (the body element is replaced) and hides itself when
+    the grid isn't wider than its viewport.
+    """
+    class TopScrollbar(pn.reactive.ReactiveHTML):
+        _template = (
+            '<div id="bar" class="osm-topscroll" '
+            'style="overflow-x:auto;overflow-y:hidden;height:14px;width:100%">'
+            '<div id="inner" style="height:1px"></div></div>'
+        )
+        _scripts = {
+            "render": r"""
+            // Panel renders each component in its own shadow root, so a plain
+            // document query can't see the Tabulator body. Walk shadow roots.
+            function deepFindHolder() {
+                let found = null;
+                (function walk(root) {
+                    if (found) return;
+                    const hit = root.querySelector('.tabulator-tableholder');
+                    if (hit) { found = hit; return; }
+                    root.querySelectorAll('*').forEach(function(e) {
+                        if (!found && e.shadowRoot) walk(e.shadowRoot);
+                    });
+                })(document);
+                return found;
+            }
+            let holder = null;
+            function onHolderScroll() {
+                if (holder && bar.scrollLeft !== holder.scrollLeft) {
+                    bar.scrollLeft = holder.scrollLeft;
+                }
+            }
+            function bindAndSync() {
+                // Re-locate only when the body is gone (initial load, or the
+                // table was swapped out on a type switch) — cheap on every tick.
+                if (!holder || !holder.isConnected) {
+                    holder = deepFindHolder();
+                    if (holder) holder.addEventListener('scroll', onHolderScroll);
+                }
+                if (holder) {
+                    inner.style.width = holder.scrollWidth + 'px';
+                    const overflow = holder.scrollWidth > holder.clientWidth + 1;
+                    bar.style.display = overflow ? 'block' : 'none';
+                } else {
+                    bar.style.display = 'none';
+                }
+            }
+            bar.addEventListener('scroll', function() {
+                if (holder && holder.scrollLeft !== bar.scrollLeft) {
+                    holder.scrollLeft = bar.scrollLeft;
+                }
+            });
+            setInterval(bindAndSync, 350);
+            bindAndSync();
+            """,
+        }
+
+    return TopScrollbar(sizing_mode="stretch_width", height=14, margin=(0, 0, 0, 0))

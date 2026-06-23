@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 import pandas as pd
 
+from .units import ip_conversion
+
 TOPOLOGY = {
     "OS:Node", "OS:Connection", "OS:Connector:Splitter", "OS:Connector:Mixer",
     "OS:PortList", "OS:AirLoopHVAC:ZoneSplitter", "OS:AirLoopHVAC:ZoneMixer",
@@ -88,12 +90,16 @@ class ModelReader:
                 row[f"field_{i}"] = value
                 if i not in meta:
                     props = idf_field.get().properties() if idf_field.is_initialized() else None
+                    si_unit = _opt(props.units) if props else None
+                    # The IDD's ipUnits is empty for almost every field, so derive
+                    # the IP display unit from our own SI→IP table instead.
+                    conv = ip_conversion(si_unit, label)
                     meta[i] = FieldMeta(
                         index=i,
                         label=label,
                         is_reference=is_ref,
-                        si_unit=_opt(props.units) if props else None,
-                        ip_unit=_opt(props.ipUnits) if props else None,
+                        si_unit=si_unit,
+                        ip_unit=conv[0] if conv else None,
                     )
             self._rows_by_type[otype].append(row)
 

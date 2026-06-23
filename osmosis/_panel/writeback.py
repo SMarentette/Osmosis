@@ -178,8 +178,8 @@ class WriteBack:
         if m is None or not m.si_unit or not m.ip_unit:
             return value
         try:
-            from .units import to_si as _to_si
-            return _to_si(float(value), m.si_unit, m.ip_unit)
+            from .units import ip_to_si
+            return ip_to_si(float(value), m.si_unit, m.label)
         except (ValueError, TypeError):
             return value
 
