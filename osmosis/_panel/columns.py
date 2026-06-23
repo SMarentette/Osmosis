@@ -3,6 +3,14 @@ from __future__ import annotations
 
 from .reader import FieldMeta, ModelReader
 
+# A reference field whose candidate list is broader than this gets a plain text
+# editor instead of a dropdown. A "list" editor here makes Tabulator build a
+# header-filter ``<select>`` with one ``<option>`` per candidate the moment the
+# grid renders; for a generic reference resolving to every named object (e.g.
+# OS:AdditionalProperties' "Object Name" → thousands of entries) that locks up
+# the browser on load. Jump-to-reference still works via ``ref_options``.
+MAX_DROPDOWN_OPTIONS = 500
+
 
 def build_column_config(
     meta: dict[int, FieldMeta],
@@ -28,12 +36,17 @@ def build_column_config(
         if m.is_reference:
             names = reader.candidate_names_for(m)
             ref_options[col] = names
-            editors[col] = {
-                "type": "list",
-                "values": names,
-                "autocomplete": True,
-                "clearable": True,
-            }
+            if len(names) <= MAX_DROPDOWN_OPTIONS:
+                editors[col] = {
+                    "type": "list",
+                    "values": names,
+                    "autocomplete": True,
+                    "clearable": True,
+                }
+            else:
+                # Too many candidates for a usable dropdown — a list editor here
+                # would freeze the browser building the header-filter options.
+                editors[col] = "input"
             formatters[col] = {"type": "plaintext"}
         elif _is_numeric_unit(m):
             editors[col] = {"type": "number", "step": 0.001}

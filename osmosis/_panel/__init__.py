@@ -75,7 +75,7 @@ class PanelApp:
         self.writeback = WriteBack(self)
 
         # UI widgets — populated in build()
-        self._all_type_options: list[str] = []
+        self._all_type_options: dict[str, str] = {}
         self.type_search = None
         self.type_select = None
         self.sidebar_toggle = None
@@ -107,13 +107,16 @@ class PanelApp:
         if not counts:
             return pn.pane.Markdown("No objects found in model.")
 
-        options = [f"{t}  ({n})" for t, n in counts]
-        initial = options[0]
-        if self._initial_type:
-            for opt in options:
-                if opt.startswith(self._initial_type + "  ("):
-                    initial = opt
-                    break
+        # Options map a display label ("OS:Type  (n)") to the bare type name.
+        # The widget's *value* is the type name, so it round-trips through the
+        # browser untouched — encoding the count in the value (via whitespace)
+        # broke selection because the listbox normalizes the value on the way
+        # back, and the mismatched string was silently dropped.
+        options = self._build_options(counts)
+        type_names = list(options.values())
+        initial = type_names[0]
+        if self._initial_type and self._initial_type in type_names:
+            initial = self._initial_type
 
         self._all_type_options = options
 
@@ -275,10 +278,15 @@ class PanelApp:
     # Type / unit switching
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _build_options(counts) -> dict[str, str]:
+        """Map display label ``"OS:Type  (n)"`` → bare type name (the value)."""
+        return {f"{t}  ({n})": t for t, n in counts}
+
     def _switch_type(self, *_):
         if not self.type_select or not self.type_select.value:
             return
-        self.current_type = self.type_select.value.split("  (")[0]
+        self.current_type = self.type_select.value
         self._render()
         self._clear_status()
 
@@ -370,14 +378,12 @@ class PanelApp:
     def _go_back(self, *_):
         if not self._nav_history:
             return
-        opt, focus = self._nav_history.pop()
+        otype, focus = self._nav_history.pop()
         self._update_back_btn()
-        # Counts in the option label may have shifted; re-resolve by type name.
-        otype = opt.split("  (")[0]
-        self._goto_type(self._option_for(otype) or opt, focus_handle=focus)
+        self._goto_type(otype, focus_handle=focus)
 
     def _goto_type(self, opt: str, *, focus_handle: str | None = None):
-        """Navigate the sidebar to a type option and optionally select a row."""
+        """Navigate the sidebar to a type (the bare type name) and select a row."""
         if self.type_search is not None and (
             self.type_search.value or self.type_search.value_input
         ):
@@ -724,24 +730,24 @@ class PanelApp:
             self.table.value = df
 
     def _option_for(self, otype: str) -> str | None:
-        prefix = otype + "  ("
-        for opt in self.type_select.options:
-            if opt.startswith(prefix):
-                return opt
-        return None
+        """The selectable value for a type name, or None if it isn't listed."""
+        return otype if otype in self.type_select.options.values() else None
 
     def _refresh_type_select(self):
         """Rebuild the type sidebar after structural changes (delete, revert)."""
-        counts = self.reader.type_counts()
-        options = [f"{t}  ({n})" for t, n in counts]
+        options = self._build_options(self.reader.type_counts())
         self._all_type_options = options
         current = self.type_select.value
         # Re-apply the active search filter if any.
         query = self._search_query()
-        filtered = [o for o in options if query in o.lower()] if query else options
+        filtered = (
+            {l: v for l, v in options.items() if query in l.lower()}
+            if query else options
+        )
         self.type_select.options = filtered
-        if current not in filtered:
-            self.type_select.value = filtered[0] if filtered else None
+        values = list(filtered.values())
+        if current not in values:
+            self.type_select.value = values[0] if values else None
 
     def _toggle_sidebar(self, *_):
         expanded = self._sidebar_col.visible
@@ -758,18 +764,21 @@ class PanelApp:
     def _filter_types(self, *_):
         query = self._search_query()
         if query:
-            filtered = [o for o in self._all_type_options if query in o.lower()]
+            filtered = {
+                l: v for l, v in self._all_type_options.items() if query in l.lower()
+            }
         else:
-            filtered = list(self._all_type_options)
+            filtered = dict(self._all_type_options)
         current = self.type_select.value
         self.type_select.options = filtered
-        if filtered:
+        values = list(filtered.values())
+        if values:
             # When a search is active, jump to the first match so typing navigates
             # the list. When clearing the search, restore the previous selection.
             if query:
-                self.type_select.value = filtered[0]
+                self.type_select.value = values[0]
             else:
-                self.type_select.value = current if current in filtered else filtered[0]
+                self.type_select.value = current if current in values else values[0]
 
     def _toast(self, msg: str, alert_type: str = "primary"):
         self._show_status(msg, alert_type)
