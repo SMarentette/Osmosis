@@ -100,6 +100,13 @@ class SpaceTemplateStandards(Enum):
             for rec in records:
                 member = _identifier(_db.slugify(rec.name))
                 cat.setdefault(member, SpaceTemplate(self, member, rec))
+            # Synthetic "Void" template — present in every standard. All loads
+            # are None, so the loader builds a SpaceType with zero internal
+            # loads (no People/Lights/Equipment/DHW).
+            void_rec = _db.SpaceRecord(
+                source=self.source, version=self.version, name="Void"
+            )
+            cat.setdefault("VOID", SpaceTemplate(self, "VOID", void_rec))
             _SPACE_CATALOG[self] = cat
         return cat
 
@@ -215,8 +222,21 @@ def _build_schedule_templates() -> type[Enum]:
 ScheduleTemplates = _build_schedule_templates()
 
 
+import re as _re
+
+# NECB schedules scoped to one letter group are named ``NECB-<LETTER>-…``;
+# generic ones (e.g. ``NECB-Activity``, the People Activity level) carry no
+# letter and apply to every group.
+_LETTER_SCOPED = _re.compile(r"^NECB-[A-Z]-")
+
+
 def _necb_group(cls, letter: str) -> list:
-    """All NECB schedules for one letter group that belong in a schedule set."""
+    """All NECB schedules for one letter group that belong in a schedule set.
+
+    Includes the group's letter-scoped schedules (``NECB-C-…``) plus any generic
+    NECB schedule that maps to a set slot but isn't tied to a letter — notably
+    ``NECB-Activity`` (People Activity level), which is shared across all groups.
+    """
     from ._db import schedule_records
     from .loader import _CATEGORY_SLOT
 
@@ -226,8 +246,8 @@ def _necb_group(cls, letter: str) -> list:
         rec.name
         for rec in schedule_records()
         if rec.source == "NECB"
-        and rec.name.startswith(prefix)
         and rec.category in _CATEGORY_SLOT
+        and (rec.name.startswith(prefix) or not _LETTER_SCOPED.match(rec.name))
     }
     members = [m for m in cls if m.value[0] == "NECB" and m.value[1] in wanted]
     return sorted(members, key=lambda m: m.value[1])

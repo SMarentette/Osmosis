@@ -175,6 +175,33 @@ def _save_overlays(overlays: dict[str, list[dict[str, Any]]], base: Path | None 
     _write_json(_overlay_config_path(base), {"levels": overlays})
 
 
+def _extract_pdf_page(raw: bytes, page_index: int) -> tuple[bytes, int] | None:
+    """Pull a single page out of a (possibly huge) PDF as its own 1-page PDF.
+
+    Returns ``(single_page_pdf_bytes, page_count_of_source)`` with the page
+    clamped to a valid index, or ``None`` when PyMuPDF is missing or the bytes
+    can't be parsed. Keeping only the chosen page is what stops large
+    multi-sheet drawing sets from being copied into ``overlay/`` whole.
+    """
+    try:
+        import fitz  # PyMuPDF
+    except ImportError:
+        return None
+    try:
+        with fitz.open(stream=raw, filetype="pdf") as src:
+            page_count = src.page_count
+            if page_count == 0:
+                return None
+            idx = page_index if 0 <= page_index < page_count else 0
+            out = fitz.open()
+            out.insert_pdf(src, from_page=idx, to_page=idx)
+            single = out.tobytes(garbage=4, deflate=True)
+            out.close()
+    except Exception:
+        return None
+    return single, page_count
+
+
 def _render_overlay_png_b64(
     pdf_path: Path, page_index: int, dpi: float
 ) -> tuple[str, int, int] | None:
@@ -547,6 +574,9 @@ _CSS = """
 #{wid} .fp-ctl select:hover {{ border-color: {accent_border}; }}
 #{wid} .fp-switch {{ display: inline-flex; align-items: center; gap: 6px;
   cursor: pointer; user-select: none; font-size: 12px; color: {muted}; }}
+#{wid} .fp-fill-ctl {{ display: inline-flex; align-items: center; gap: 6px;
+  font-size: 12px; color: {muted}; white-space: nowrap; }}
+#{wid} .fp-fill-ctl input[type=range] {{ width: 76px; cursor: pointer; accent-color: {accent}; }}
 #{wid} .fp-zoom {{ display: flex; gap: 2px; background: {chip_bg};
   border: 1px solid {border2}; border-radius: 9px; padding: 3px; }}
 #{wid} .fp-zoom button {{ cursor: pointer; border: none; border-radius: 7px;
@@ -663,12 +693,15 @@ _CSS = """
   transform: translateX(-50%); font-size: 11px; color: {muted};
   pointer-events: none; white-space: nowrap; opacity: 0.55; }}
 #{wid} .sp {{ stroke: {sp_stroke}; stroke-width: 1.1;
-  vector-effect: non-scaling-stroke; cursor: pointer; fill-opacity: .88;
+  vector-effect: non-scaling-stroke; cursor: pointer;
+  fill-opacity: var(--sp-fill, .88);
   transition: fill-opacity .12s; }}
-#{wid} .sp:hover {{ fill-opacity: 1; stroke: {accent}; stroke-width: 2; }}
-#{wid} .sp.sel {{ stroke: {accent}; stroke-width: 2.6; fill-opacity: 1;
-  filter: drop-shadow(0 0 6px {sel_glow}); }}
-#{wid} .sp.dim {{ fill-opacity: .10; stroke-opacity: .25; }}
+#{wid} .sp:hover {{ fill-opacity: calc(var(--sp-fill, .88) + .12); stroke: {accent}; stroke-width: 2; }}
+/* Selected spaces stay fully opaque with a bold outline + glow so they read
+   clearly even when the fill slider is low and a PDF sheet sits underneath. */
+#{wid} .sp.sel {{ stroke: {accent}; stroke-width: 3.4; fill-opacity: 1;
+  filter: drop-shadow(0 0 3px {sel_glow}) drop-shadow(0 0 7px {sel_glow}); }}
+#{wid} .sp.dim {{ fill-opacity: calc(var(--sp-fill, .88) * .12); stroke-opacity: .25; }}
 #{wid} .sp.off {{ display: none; }}
 #{wid} .sp-lbl {{ fill: {lbl_fill}; pointer-events: none; text-anchor: middle;
   paint-order: stroke; stroke: {lbl_stroke}; stroke-width: 3px;
@@ -1588,6 +1621,18 @@ function render({ model, el }) {
     });
   });
 
+  // ---------- space fill opacity ----------
+  // Drives the --sp-fill CSS variable so the whole stage dims at once; selected
+  // spaces ignore it (they stay opaque + glow) so they read over a PDF sheet.
+  var fillSlider = root.querySelector('.fp-sp-fill');
+  if (fillSlider) {
+    var applyFill = function() {
+      root.style.setProperty('--sp-fill', (fillSlider.value / 100).toFixed(2));
+    };
+    fillSlider.addEventListener('input', applyFill);
+    applyFill();
+  }
+
   // ---------- overlay show/hide + expander ----------
   var ovShow = root.querySelector('.fp-ov-show');
   function applyOverlayVisible() {
@@ -2268,6 +2313,19 @@ class FloorPlan2D:
             self._send_to_js({"kind": "overlay_error", "level": level,
                               "error": "Could not decode the uploaded PDF."})
             return
+        try:
+            page_index = max(0, int(msg.get("page", 1)) - 1)
+        except (TypeError, ValueError):
+            page_index = 0
+        # Extract only the requested page so large multi-sheet drawing sets
+        # aren't copied into overlay/ whole. Falls back to the full PDF when
+        # PyMuPDF is unavailable (rendering would fail later anyway).
+        extracted = _extract_pdf_page(raw, page_index)
+        if extracted is not None:
+            raw = extracted[0]
+            stored_page_index = 0
+        else:
+            stored_page_index = page_index
         overlay_id = "ov" + uuid.uuid4().hex[:8]
         dest_name = f"{_safe_file_name(level)}_{overlay_id}.pdf"
         try:
@@ -2276,13 +2334,9 @@ class FloorPlan2D:
             self._send_to_js({"kind": "overlay_error", "level": level,
                               "error": f"Could not save PDF: {exc}"})
             return
-        try:
-            page_index = max(0, int(msg.get("page", 1)) - 1)
-        except (TypeError, ValueError):
-            page_index = 0
         entry = _normalize_overlay({
             "id": overlay_id, "pdf_file": dest_name,
-            "filename": msg.get("filename", dest_name), "page_index": page_index,
+            "filename": msg.get("filename", dest_name), "page_index": stored_page_index,
         })
         self._overlays.setdefault(level, []).append(entry)
         _save_overlays(self._overlays, self._base_dir)
@@ -2604,6 +2658,8 @@ class FloorPlan2D:
       <select class="fp-prop-select"{prop_select_style}></select>
     </span>
     <label class="fp-switch"><input type="checkbox" class="fp-labels"> Labels</label>
+    <label class="fp-fill-ctl" title="Space fill opacity — lower it to see a PDF overlay through the spaces">Fill
+      <input type="range" class="fp-sp-fill" min="0" max="100" value="88"></label>
     <label class="fp-switch fp-ov-switch" style="display:none"><input type="checkbox" class="fp-ov-show" checked> Overlay</label>
     <span class="fp-zoom">
       <button data-z="out" title="Zoom out">−</button><button data-z="fit" title="Fit view">Fit</button><button data-z="in" title="Zoom in">+</button>

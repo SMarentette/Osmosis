@@ -136,6 +136,8 @@ def test_necb_group_collects_set_schedules():
         "NECB-A-Lighting",
         "NECB-A-Electric-Equipment",
         "NECB-A-Service Water Heating",
+        # Generic (non-letter-scoped) People Activity level, shared by all groups.
+        "NECB-Activity",
     }
     assert ScheduleTemplates.necb_group("NECB-A") == group
     assert ScheduleTemplates.necb_group("NECB_A") == group
@@ -145,6 +147,7 @@ def test_create_schedule_set_from_group_fills_all_slots():
     model = osmo.Model.new()
     ss = model.create_schedule_set("NECB A", ScheduleTemplates.necb_group("A")).raw
     assert ss.numberofPeopleSchedule().get().name().get() == "NECB-A-Occupancy"
+    assert ss.peopleActivityLevelSchedule().get().name().get() == "NECB-Activity"
     assert ss.lightingSchedule().get().name().get() == "NECB-A-Lighting"
     assert ss.electricEquipmentSchedule().get().name().get() == "NECB-A-Electric-Equipment"
     assert ss.hotWaterEquipmentSchedule().get().name().get() == "NECB-A-Service Water Heating"

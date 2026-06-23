@@ -334,7 +334,15 @@ def _make_type_limits(raw_model, name, units, max_value):
         tl.setUpperLimitValue(1.0)
         tl.setNumericType("Discrete" if u == "ON_OFF" else "Continuous")
         tl.setUnitType("Dimensionless")
-    else:  # W or anything else: leave unbounded
+    elif u == "W":
+        # Watts-per-person activity level (NECB-Activity). The People Activity
+        # Level slot rejects a schedule unless its type limits declare the
+        # ActivityLevel unit type, so set it explicitly rather than leaving it
+        # unbounded/dimensionless.
+        tl.setLowerLimitValue(0.0)
+        tl.setNumericType("Continuous")
+        tl.setUnitType("ActivityLevel")
+    else:  # anything else: leave unbounded
         tl.setNumericType("Continuous")
     return tl
 
@@ -375,11 +383,13 @@ def _build_schedule_ruleset(
 
     def set_design_days(day):
         if "WntrDsn" in day.day_types:
-            sd = openstudio.model.ScheduleDay(raw_model, type_limits)
+            sd = openstudio.model.ScheduleDay(raw_model)
+            sd.setScheduleTypeLimits(type_limits)
             _apply_values(sd, day.values)
             ruleset.setWinterDesignDaySchedule(sd)
         if "SmrDsn" in day.day_types:
-            sd = openstudio.model.ScheduleDay(raw_model, type_limits)
+            sd = openstudio.model.ScheduleDay(raw_model)
+            sd.setScheduleTypeLimits(type_limits)
             _apply_values(sd, day.values)
             ruleset.setSummerDesignDaySchedule(sd)
 
