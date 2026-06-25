@@ -63,7 +63,8 @@ THEMES = {
         "scroll_thumb": "#2c3d5c", "scroll_thumb_hover": "#3d5278",
         "icon": "8fa3bd",
         "none_color": _NONE_COLOR_DARK,
-        "sel_glow": "rgba(96,165,250,.55)",
+        "sel_stroke": "#ff3b46",
+        "sel_glow": "rgba(255,59,70,.6)",
     },
     "light": {
         "shell_bg": "#f1f5f9", "shell_border": "#dbe2ea",
@@ -82,7 +83,8 @@ THEMES = {
         "scroll_thumb": "#cbd5e1", "scroll_thumb_hover": "#94a3b8",
         "icon": "94a3b8",
         "none_color": _NONE_COLOR_LIGHT,
-        "sel_glow": "rgba(37,99,235,.55)",
+        "sel_stroke": "#e11d48",
+        "sel_glow": "rgba(225,29,72,.55)",
     },
 }
 
@@ -599,7 +601,7 @@ _CSS = """
 #{wid} .fp-search::placeholder {{ color: {faint}; }}
 #{wid} .fp-search:focus {{ border-color: {accent}; background-color: {panel};
   box-shadow: 0 0 0 3px {accent_soft}; }}
-#{wid} .fp-bulkbar {{ display: flex; align-items: center; gap: 6px; margin-top: 7px; }}
+#{wid} .fp-bulkbar {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 7px; }}
 #{wid} .fp-bulkbar button {{ cursor: pointer; border: 1px solid {accent_border};
   background: {accent_soft}; color: {accent}; border-radius: 8px;
   padding: 4px 9px; font-size: 11.5px; font-weight: 600; white-space: nowrap; }}
@@ -697,9 +699,11 @@ _CSS = """
   fill-opacity: var(--sp-fill, .88);
   transition: fill-opacity .12s; }}
 #{wid} .sp:hover {{ fill-opacity: calc(var(--sp-fill, .88) + .12); stroke: {accent}; stroke-width: 2; }}
-/* Selected spaces stay fully opaque with a bold outline + glow so they read
-   clearly even when the fill slider is low and a PDF sheet sits underneath. */
-#{wid} .sp.sel {{ stroke: {accent}; stroke-width: 3.4; fill-opacity: 1;
+/* Selected spaces are marked with a bold red outline + glow (the fill is left
+   untouched, so selection reads as an outline rather than a brightened fill).
+   The red contrasts with the blue hover accent and stays legible even when the
+   fill slider is low and a PDF sheet sits underneath. */
+#{wid} .sp.sel {{ stroke: {sel_stroke}; stroke-width: 3.4; stroke-opacity: 1;
   filter: drop-shadow(0 0 3px {sel_glow}) drop-shadow(0 0 7px {sel_glow}); }}
 #{wid} .sp.dim {{ fill-opacity: calc(var(--sp-fill, .88) * .12); stroke-opacity: .25; }}
 #{wid} .sp.off {{ display: none; }}
@@ -1598,6 +1602,20 @@ function render({ model, el }) {
   function clearSelection() {
     selected.clear(); primaryCid = null; paintSel(); refreshInspect();
   }
+  // Select every space on the level currently shown in the plan, ignoring the
+  // search filter — the quick way to grab a whole floor.
+  function selectAllOnLevel() {
+    var lv = currentLevel();
+    selected.clear();
+    Object.keys(data).forEach(function(cid) {
+      if (data[cid].level === lv) selected.add(cid);
+    });
+    primaryCid = null;
+    paintSel();
+    refreshInspect();
+  }
+  var selFloorBtn = root.querySelector('.fp-selfloor');
+  if (selFloorBtn) selFloorBtn.addEventListener('click', selectAllOnLevel);
   if (selAllBtn) selAllBtn.addEventListener('click', selectAllFiltered);
   var selClearBtn = root.querySelector('.fp-selclear');
   if (selClearBtn) selClearBtn.addEventListener('click', clearSelection);
@@ -1623,7 +1641,8 @@ function render({ model, el }) {
 
   // ---------- space fill opacity ----------
   // Drives the --sp-fill CSS variable so the whole stage dims at once; selected
-  // spaces ignore it (they stay opaque + glow) so they read over a PDF sheet.
+  // spaces dim with it too but keep their bold outline + glow, so they stay
+  // readable over a PDF sheet.
   var fillSlider = root.querySelector('.fp-sp-fill');
   if (fillSlider) {
     var applyFill = function() {
@@ -2674,6 +2693,7 @@ class FloorPlan2D:
           <button class="fp-lm-btn" data-lm="type" title="List space types — click one to select all its spaces">Space Types</button>
         </div>
         <div class="fp-bulkbar">
+          <button class="fp-selfloor" title="Select every space on the level currently shown">Select floor</button>
           <button class="fp-selall" title="Select everything currently listed (also: Shift-click a space)">Select filtered</button>
           <button class="fp-selclear" title="Clear the current selection">Clear</button>
           <span class="fp-selcount"></span>
