@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from .air_loop import AirLoopHVAC
     from .schedule_ruleset import ScheduleRuleset
     from .building_story import BuildingStory
+    from .planar_surface import PlanarSurface
 
 _T = TypeVar("_T", bound="OsmObject")
 
@@ -90,6 +91,7 @@ class OsmObject:
         AirLoopHVAC: type[AirLoopHVAC]
         ScheduleRuleset: type[ScheduleRuleset]
         BuildingStory: type[BuildingStory]
+        PlanarSurface: type[PlanarSurface]
 
     def __init__(self, os_obj: Any):
         """

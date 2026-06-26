@@ -21,6 +21,7 @@ from .construction import (
 )
 from .thermal_zone import ThermalZone
 from .building_story import BuildingStory
+from .planar_surface import PlanarSurface
 from .additional_properties import AdditionalProperties
 from .default_schedule_set import DefaultScheduleSet
 from .schedule_type_limits import ScheduleTypeLimits
@@ -94,6 +95,7 @@ OsmObject.PlantLoop = PlantLoop                                  # type: ignore[
 OsmObject.AirLoopHVAC = AirLoopHVAC                             # type: ignore[attr-defined]
 OsmObject.ScheduleRuleset = ScheduleRuleset                      # type: ignore[attr-defined]
 OsmObject.BuildingStory = BuildingStory                          # type: ignore[attr-defined]
+OsmObject.PlanarSurface = PlanarSurface                          # type: ignore[attr-defined]
 # ----------------------------------------------------------------------------
 
 # Suppress SWIG memory leak warnings
@@ -114,6 +116,7 @@ __all__ = [
     "add_glazing_construction",
     "ThermalZone",
     "BuildingStory",
+    "PlanarSurface",
     "AdditionalProperties",
     "DefaultScheduleSet",
     "ScheduleTypeLimits",

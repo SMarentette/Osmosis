@@ -329,9 +329,11 @@ def _space_surfaces_3d(space) -> list[dict]:
                 for v in sv
             ]
             ss_type = (_safe(lambda: ss.subSurfaceType(), "") or "").strip().lower()
+            ss_name = (_safe(lambda: ss.nameString(), "") or "").strip()
             if len(ss_pts) >= 3:
-                subs.append({"t": ss_type, "v": ss_pts})
-        result.append({"t": stype, "bc": bc, "v": pts, "s": subs})
+                subs.append({"t": ss_type, "n": ss_name, "v": ss_pts})
+        s_name = (_safe(lambda: surface.nameString(), "") or "").strip()
+        result.append({"t": stype, "n": s_name, "bc": bc, "v": pts, "s": subs})
     return result
 
 
@@ -744,6 +746,19 @@ _CSS = """
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   border-bottom: 1px solid {border}; }}
 #{wid} .fp-sel-item.muted {{ color: {faint}; border-bottom: none; }}
+#{wid} .fp-surftree {{ display: flex; flex-direction: column; gap: 1px; }}
+#{wid} .fp-surf-row {{ display: flex; align-items: center; gap: 7px;
+  font-size: 11.5px; color: {text2}; padding: 3px 6px; border-radius: 6px;
+  cursor: pointer; }}
+#{wid} .fp-surf-row:hover {{ background: {accent_soft}; }}
+#{wid} .fp-surf-row.active {{ background: {accent_soft};
+  box-shadow: inset 0 0 0 1px {accent_border}; }}
+#{wid} .fp-surf-sub {{ padding-left: 20px; }}
+#{wid} .fp-surf-dot {{ width: 9px; height: 9px; border-radius: 2px;
+  flex: none; }}
+#{wid} .fp-surf-name {{ overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; flex: 1 1 auto; min-width: 0; }}
+#{wid} .fp-surf-meta {{ color: {faint}; flex: none; font-size: 10.5px; }}
 #{wid} .fp-legend-sec {{ flex: 1 1 45%; min-height: 0; display: flex;
   flex-direction: column; border-top: 1px solid {border}; }}
 #{wid} .fp-legend-body {{ flex: 1 1 auto; min-height: 0; overflow-y: auto;
@@ -849,6 +864,19 @@ function render({ model, el }) {
   var cbKey = 'type', cbProp = '';
   var hiddenVals = {};
   var update3d = function() {};   // reassigned by the 3D view block (if present)
+  // Surface tree (model.floor_plan(show_surfaces=True)): show a per-space
+  // Surface → SubSurface tree in the inspector; clicking a row emphasizes that
+  // exact surface in the 3D view. hlSurf is {cid, si, ssi|null}.
+  var showSurfaces = !!P.show_surfaces;
+  var hlSurf = null;
+  // Swatch colors mirror the 3D view's SURF_RGB / SUB_RGB so the tree dots read
+  // the same as the geometry.
+  var SURF_SWATCH = { wall: '#ced3dc', roof: '#967460', roofceiling: '#967460',
+    floor: '#78808c' };
+  var SUB_SWATCH = { fixedwindow: '#7dcdee', operablewindow: '#7dcdee',
+    glassdoor: '#7dcdee', skylight: '#7dcdee', tubulardaylightdome: '#7dcdee',
+    tubulardaylightdiffuser: '#7dcdee', fixeddoor: '#e4985c', door: '#e4985c',
+    overheaddoor: '#e4985c' };
 
   // ---------- PDF overlays (per level) ----------
   var overlays = {};
@@ -1128,6 +1156,7 @@ function render({ model, el }) {
   // placeholder when empty, full details for a single space, or a bulk-assign
   // panel when several are selected.
   function refreshInspect() {
+    hlSurf = null;   // selection changed — drop any per-surface emphasis
     if (selected.size === 0) {
       inspect.innerHTML = '<span class="muted">Select a space in the list or '
         + 'plan to inspect it. Ctrl-click to add more; Shift-click (or '
@@ -1182,11 +1211,60 @@ function render({ model, el }) {
         + '</span><select class="fp-prop-edit" data-name="' + esc(name)
         + '">' + optionsFor(name, cur) + '</select></div>';
     });
+    if (showSurfaces) h += surfaceTreeHtml(info.cid);
     inspect.innerHTML = h;
     bindEditSelects();
     bindTypeSelect();
     bindOaSelect();
     bindCsSelect();
+    bindSurfaceTree();
+  }
+
+  // Build the Surface → SubSurface tree for one space from the 3D payload
+  // (which carries surface/sub-surface names). Each row maps back to its
+  // geometry by index so a click can light it up in 3D.
+  function surfaceTreeHtml(cid) {
+    var surfs = (P.threed && P.threed.spaces && P.threed.spaces[cid]) || [];
+    if (!surfs.length) return '';
+    var h = '<div class="fp-edit-head">Surfaces</div><div class="fp-surftree">';
+    surfs.forEach(function(surf, si) {
+      var col = SURF_SWATCH[surf.t] || '#bcc4d0';
+      var meta = surf.t + (surf.bc ? ', ' + surf.bc : '');
+      h += '<div class="fp-surf-row" data-cid="' + esc(cid) + '" data-si="' + si
+        + '"><span class="fp-surf-dot" style="background:' + col + '"></span>'
+        + '<span class="fp-surf-name">' + esc(surf.n || surf.t) + '</span>'
+        + '<span class="fp-surf-meta">' + esc(meta) + '</span></div>';
+      (surf.s || []).forEach(function(ss, ssi) {
+        var scol = SUB_SWATCH[ss.t] || '#7dcdee';
+        h += '<div class="fp-surf-row fp-surf-sub" data-cid="' + esc(cid)
+          + '" data-si="' + si + '" data-ssi="' + ssi + '">'
+          + '<span class="fp-surf-dot" style="background:' + scol + '"></span>'
+          + '<span class="fp-surf-name">' + esc(ss.n || ss.t) + '</span>'
+          + '<span class="fp-surf-meta">' + esc(ss.t) + '</span></div>';
+      });
+    });
+    return h + '</div>';
+  }
+
+  function bindSurfaceTree() {
+    inspect.querySelectorAll('.fp-surf-row').forEach(function(rw) {
+      rw.onclick = function() {
+        inspect.querySelectorAll('.fp-surf-row.active').forEach(function(o) {
+          o.classList.remove('active');
+        });
+        rw.classList.add('active');
+        var ssi = rw.getAttribute('data-ssi');
+        hlSurf = {
+          cid: rw.getAttribute('data-cid'),
+          si: parseInt(rw.getAttribute('data-si'), 10),
+          ssi: ssi != null ? parseInt(ssi, 10) : null,
+        };
+        // Surfaces only read in 3D — switch there if we're on the 2D tab.
+        var tab3 = root.querySelector('.fp-view-tab[data-view="3d"]');
+        if (tab3 && !tab3.classList.contains('active')) tab3.click();
+        else update3d();
+      };
+    });
   }
 
   function showBulkInspect() {
@@ -2040,6 +2118,19 @@ function render({ model, el }) {
       items.forEach(function(it) {
         gSel3.appendChild(mkPoly3(it.v, it.fill, it.stroke, it.sw));
       });
+
+      // A surface picked in the inspector tree gets a gold overlay on top of
+      // everything, so it's unmistakable against the blue selection fill.
+      if (hlSurf) {
+        var hsurf = (data3d.spaces[hlSurf.cid] || [])[hlSurf.si];
+        var geom = hsurf
+          ? (hlSurf.ssi != null ? (hsurf.s || [])[hlSurf.ssi] : hsurf)
+          : null;
+        if (geom && geom.v) {
+          gSel3.appendChild(mkPoly3(
+            geom.v, 'rgba(245,184,61,0.5)', 'rgba(245,184,61,1)', 2.5));
+        }
+      }
     };
 
     var drag3 = null;
@@ -2135,10 +2226,14 @@ class FloorPlan2D:
         theme: str = "dark",
         base_dir: "Path | str | None" = None,
         property_dict: dict[str, list] | None = None,
+        show_surfaces: bool = True,
     ):
         self.model = model
         self.title = title
         self.theme = theme if theme in THEMES else "dark"
+        # When True, the inspector shows a per-space Surface → SubSurface tree
+        # whose rows highlight the matching geometry in the 3D view.
+        self.show_surfaces = show_surfaces
         self._base_dir = Path(base_dir) if base_dir is not None else None
         # PDF overlays keyed by level, loaded from the shared ./overlay/ folder.
         self._overlays = _load_overlays(self._base_dir)
@@ -2208,6 +2303,7 @@ class FloorPlan2D:
         groups: dict[str, list[str]] = {lv: [] for lv in m.levels}
         for sp in m.spaces:
             info[sp.cid] = {
+                "cid": sp.cid,
                 "name": sp.name,
                 "type": sp.space_type,
                 "zone": sp.zone,
@@ -2608,10 +2704,12 @@ class FloorPlan2D:
         for sp in self.model.spaces:
             surfs = []
             for surf in sp.surfaces_3d:
-                subs = [{"t": ss["t"], "v": [shift(p) for p in ss["v"]]}
+                subs = [{"t": ss["t"], "n": ss.get("n", ""),
+                         "v": [shift(p) for p in ss["v"]]}
                         for ss in surf["s"]]
                 surfs.append({
                     "t": surf["t"],
+                    "n": surf.get("n", ""),
                     "bc": surf.get("bc", ""),
                     "v": [shift(p) for p in surf["v"]],
                     "s": subs,
@@ -2640,6 +2738,7 @@ class FloorPlan2D:
             "levels": list(m.levels),
             "overlays": overlays,
             "threed": self._build_3d_payload(),
+            "show_surfaces": self.show_surfaces,
             "palette": _PALETTE,
             "none_color": THEMES[self.theme]["none_color"],
             "width": round((maxx - minx) or 1.0, 3),
@@ -2863,8 +2962,9 @@ def render_floor_plan(
     model, title: str = "Floor Plan", theme: str = "dark",
     base_dir: "Path | str | None" = None,
     property_dict: dict[str, list] | None = None,
+    show_surfaces: bool = True,
 ) -> FloorPlan2D:
     return FloorPlan2D(
         extract_floor_plan(model), title=title, theme=theme, base_dir=base_dir,
-        property_dict=property_dict,
+        property_dict=property_dict, show_surfaces=show_surfaces,
     )

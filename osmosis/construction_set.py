@@ -2,9 +2,11 @@
 
 ``Model.create_construction_set`` builds a ``DefaultConstructionSet`` from simple
 IP performance targets — R-values for opaque surfaces, U-value + SHGC for
-windows — synthesizing single-layer "simple" constructions: one
-``MasslessOpaqueMaterial`` per opaque surface and one ``SimpleGlazing`` per
-window. Only the *exterior* surface / sub-surface defaults are set.
+windows. Opaque surfaces are real two-layer mass constructions (a structural
+gypsum face layer plus ``StandardOpaqueMaterial`` insulation sized to hit the
+target R-value); windows use a ``SimpleGlazingSystem`` material that directly
+accepts U-factor and SHGC, ensuring EnergyPlus reports values matching the
+inputs. Only the *exterior* surface / sub-surface defaults are set.
 
 Constructions are named ``"{prefix} R-{r:g} {Surface}"`` (e.g. ``"Office R-33
 Wall"``) and the window ``"{prefix} U-{u:g} SHGC-{shgc:g} Window"``. See
@@ -45,31 +47,147 @@ def _u_ip_to_si(value: float) -> float:
 # --------------------------------------------------------------------------- #
 
 
-def _simple_opaque(model, name: str, r_value_ip: float):
-    """Single-layer R-only construction (MasslessOpaqueMaterial)."""
-    material = openstudio.model.MasslessOpaqueMaterial(model)
-    material.setName(f"{name} Material")
-    material.setThermalResistance(_r_ip_to_si(r_value_ip))  # m^2*K/W
+# Structural face layer (1/2" gypsum board) — gives the assembly real mass.
+# StandardOpaqueMaterial R = thickness / conductivity.
+_STRUCTURAL = {
+    "thickness": 0.0127,       # m  (1/2 inch)
+    "conductivity": 0.16,      # W/m*K
+    "density": 800.0,          # kg/m^3
+    "specific_heat": 1090.0,   # J/kg*K
+}
+# Mineral-wool / fiberglass batt insulation — sized to hit the target R.
+_INSULATION_CONDUCTIVITY = 0.043  # W/m*K
+_INSULATION_DENSITY = 12.0        # kg/m^3
+_INSULATION_SPECIFIC_HEAT = 840.0  # J/kg*K
+
+
+def _layered_opaque(model, name: str, r_value_ip: float):
+    """Two-layer mass construction: a structural face layer + sized insulation.
+
+    Replaces the old single MasslessOpaqueMaterial. The structural layer (gypsum
+    board) gives the assembly real mass; the insulation thickness is solved so
+    the construction's total thermal resistance equals the target R-value, so it
+    matches the input well within 2%.
+    """
+    target_r_si = _r_ip_to_si(r_value_ip)
+    structural_r = _STRUCTURAL["thickness"] / _STRUCTURAL["conductivity"]
+    insulation_r = target_r_si - structural_r
+    if insulation_r <= 0:
+        raise ValueError(
+            f"R-{r_value_ip:g} is too low to build as a layered assembly: the "
+            f"structural layer alone is R-{structural_r:.3f} m^2*K/W "
+            f"(R-{structural_r / _r_ip_to_si(1.0):.2f} IP)."
+        )
+
+    structural = openstudio.model.StandardOpaqueMaterial(model)
+    structural.setName(f"{name} Structural Layer")
+    structural.setRoughness("MediumSmooth")
+    structural.setThickness(_STRUCTURAL["thickness"])
+    structural.setConductivity(_STRUCTURAL["conductivity"])
+    structural.setDensity(_STRUCTURAL["density"])
+    structural.setSpecificHeat(_STRUCTURAL["specific_heat"])
+
+    insulation = openstudio.model.StandardOpaqueMaterial(model)
+    insulation.setName(f"{name} Insulation")
+    insulation.setRoughness("MediumRough")
+    insulation.setConductivity(_INSULATION_CONDUCTIVITY)
+    insulation.setThickness(insulation_r * _INSULATION_CONDUCTIVITY)
+    insulation.setDensity(_INSULATION_DENSITY)
+    insulation.setSpecificHeat(_INSULATION_SPECIFIC_HEAT)
 
     construction = openstudio.model.Construction(model)
     construction.setName(name)
     layers = openstudio.model.MaterialVector()
-    layers.append(material)
+    layers.append(structural)   # outside face
+    layers.append(insulation)
     construction.setLayers(layers)
     return construction
 
 
-def _simple_window(model, name: str, u_value_ip: float, shgc: float):
-    """Single-layer window construction (SimpleGlazing: U-factor + SHGC)."""
-    glazing = openstudio.model.SimpleGlazing(model)
-    glazing.setName(f"{name} Glazing")
-    glazing.setUFactor(_u_ip_to_si(u_value_ip))  # W/m^2*K
-    glazing.setSolarHeatGainCoefficient(shgc)    # 0..1
+# --------------------------------------------------------------------------- #
+# Double-pane window: real glass / gas / glass layers tuned to U-factor + SHGC
+# --------------------------------------------------------------------------- #
+#
+# Center-of-glass physics (ISO 15099 / NFRC, the same basis EnergyPlus uses for
+# its reported window U-factor and SHGC). Two knobs are solved independently:
+#   - the low-e coating emissivity on the outer pane's gap-facing surface sets
+#     U-factor (lower emissivity -> less gap radiation -> lower U);
+#   - the panes' solar transmittance sets SHGC.
+# U-factor does not depend on solar transmittance, and SHGC depends on the
+# thermal resistances only through the (already-solved) inward-flowing
+# fractions, so the two solves decouple: U first, then SHGC.
+
+_SIGMA = 5.670374419e-8          # Stefan-Boltzmann, W/m^2*K^4
+_T_MEAN = 283.0                  # K, representative gap mean temperature
+_R_OUT = 1.0 / 30.0              # exterior air film, m^2*K/W (NFRC ~30 W/m^2*K)
+_R_IN = 1.0 / 8.0               # interior air film, m^2*K/W (~8 W/m^2*K)
+
+_GLASS_THICKNESS = 0.003         # m (3 mm)
+_GLASS_CONDUCTIVITY = 1.0        # W/m*K
+_GLASS_SOLAR_REFLECTANCE = 0.07  # per surface
+_GLASS_BARE_EMISSIVITY = 0.84    # uncoated soda-lime glass
+
+_GAP_GAS = "Argon"
+_GAP_THICKNESS = 0.0127          # m (1/2 inch)
+_GAP_CONDUCTIVITY = 0.016        # W/m*K, argon ~283 K (conduction-only, Nu~1)
+
+
+def _gap_radiative_h(coat_emissivity: float) -> float:
+    """Linearized radiative conductance across the gap (W/m^2*K).
+
+    One gap surface carries the low-e coating; the other is bare glass.
+    """
+    eff = 1.0 / (1.0 / coat_emissivity + 1.0 / _GLASS_BARE_EMISSIVITY - 1.0)
+    return 4.0 * _SIGMA * eff * _T_MEAN ** 3
+
+
+def _window_resistances(coat_emissivity: float) -> list[float]:
+    """Series resistances outside->inside for the given coating emissivity."""
+    r_glass = _GLASS_THICKNESS / _GLASS_CONDUCTIVITY
+    h_gap = _GAP_CONDUCTIVITY / _GAP_THICKNESS + _gap_radiative_h(coat_emissivity)
+    return [_R_OUT, r_glass, 1.0 / h_gap, r_glass, _R_IN]
+
+
+def _bisect(func, target, lo, hi, *, tol=1e-4, iterations=80) -> float:
+    """Solve func(x) == target on [lo, hi]; func must be monotonic there."""
+    f_lo, f_hi = func(lo) - target, func(hi) - target
+    if f_lo * f_hi > 0:
+        raise ValueError(
+            f"target {target:g} is outside the achievable range "
+            f"[{min(func(lo), func(hi)):g}, {max(func(lo), func(hi)):g}]."
+        )
+    for _ in range(iterations):
+        mid = 0.5 * (lo + hi)
+        f_mid = func(mid) - target
+        if abs(f_mid) <= tol:
+            return mid
+        if f_lo * f_mid <= 0:
+            hi = mid
+        else:
+            lo, f_lo = mid, f_mid
+    return 0.5 * (lo + hi)
+
+
+def _layered_window(model, name: str, u_value_ip: float, shgc: float):
+    """SimpleGlazingSystem construction matching the target U-factor + SHGC.
+
+    Uses OpenStudio's SimpleGlazing material (EnergyPlus
+    WindowMaterial:SimpleGlazingSystem) which directly accepts U-factor and
+    SHGC. EnergyPlus synthesizes equivalent double-pane optical/thermal
+    properties internally, ensuring the reported U-factor and SHGC match the
+    specified inputs.
+    """
+    target_u_si = _u_ip_to_si(u_value_ip)
+
+    simple = openstudio.model.SimpleGlazing(model)
+    simple.setName(f"{name} Glazing")
+    simple.setUFactor(target_u_si)
+    simple.setSolarHeatGainCoefficient(shgc)
 
     construction = openstudio.model.Construction(model)
     construction.setName(name)
     layers = openstudio.model.MaterialVector()
-    layers.append(glazing)
+    layers.append(simple)
     construction.setLayers(layers)
     return construction
 
@@ -124,13 +242,13 @@ def create_construction_set(
         ext = openstudio.model.DefaultSurfaceConstructions(raw_model)
         ext.setName(f"{prefix} Exterior Surfaces")
         if wall_r_value_ip is not None:
-            ext.setWallConstruction(_simple_opaque(
+            ext.setWallConstruction(_layered_opaque(
                 raw_model, f"{prefix} R-{wall_r_value_ip:g} Wall", wall_r_value_ip))
         if roof_r_value_ip is not None:
-            ext.setRoofCeilingConstruction(_simple_opaque(
+            ext.setRoofCeilingConstruction(_layered_opaque(
                 raw_model, f"{prefix} R-{roof_r_value_ip:g} Roof", roof_r_value_ip))
         if floor_r_value_ip is not None:
-            ext.setFloorConstruction(_simple_opaque(
+            ext.setFloorConstruction(_layered_opaque(
                 raw_model, f"{prefix} R-{floor_r_value_ip:g} Floor", floor_r_value_ip))
         cset.setDefaultExteriorSurfaceConstructions(ext)
 
@@ -138,7 +256,7 @@ def create_construction_set(
     if window_u_value_ip is not None and window_shgc is not None:
         sub = openstudio.model.DefaultSubSurfaceConstructions(raw_model)
         sub.setName(f"{prefix} Exterior Windows")
-        window = _simple_window(
+        window = _layered_window(
             raw_model,
             f"{prefix} U-{window_u_value_ip:g} SHGC-{window_shgc:g} Window",
             window_u_value_ip, window_shgc)

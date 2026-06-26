@@ -310,11 +310,15 @@ class Model(OsmObject):
     ) -> "DefaultConstructionSet":
         """Build a DefaultConstructionSet from simple IP performance targets.
 
-        Synthesizes single-layer "simple" constructions: a MasslessOpaqueMaterial
-        (R-only) per opaque surface and a SimpleGlazing (U-factor + SHGC) for
-        windows. Only the exterior defaults are set. Each provided value is
-        named ``"{prefix} R-{r:g} {Surface}"`` — e.g. ``"Office R-33 Wall"`` —
-        and the window ``"{prefix} U-{u:g} SHGC-{shgc:g} Window"``.
+        Opaque surfaces are real two-layer mass constructions: a structural
+        gypsum face layer plus StandardOpaqueMaterial insulation whose thickness
+        is solved so the assembly's total thermal resistance equals the target
+        R-value (matching the input well within 2%). Windows use a
+        SimpleGlazingSystem material that directly accepts U-factor and SHGC,
+        ensuring the simulation reports values matching the inputs. Only the
+        exterior defaults are set. Each provided
+        value is named ``"{prefix} R-{r:g} {Surface}"`` — e.g. ``"Office R-33
+        Wall"`` — and the window ``"{prefix} U-{u:g} SHGC-{shgc:g} Window"``.
 
         Every field is optional; a ``None`` simply leaves that surface type
         undefined. Windows are all-or-nothing (need both U-factor and SHGC).
@@ -619,11 +623,12 @@ class Model(OsmObject):
             case_sensitive=case_sensitive,
         )
         if obj is None:
-            type_name = (
-                object_type
-                if isinstance(object_type, str)
-                else type(object_type).__name__
-            )
+            if isinstance(object_type, str):
+                type_name = object_type
+            elif isinstance(object_type, type):
+                type_name = object_type.__name__
+            else:
+                type_name = type(object_type).__name__
             raise KeyError(f"{type_name} named {name!r} was not found")
         return obj
 
@@ -796,6 +801,7 @@ class Model(OsmObject):
         self,
         theme: str = "dark",
         property_dict: dict[str, list[Any]] | None = None,
+        show_surfaces: bool = True,
     ) -> None:
         """Render an interactive 2D/3D floor plan in a Jupyter notebook.
 
@@ -825,6 +831,13 @@ class Model(OsmObject):
 
         Args:
             theme: "dark" (default) or "light".
+            show_surfaces: When True (default), add a Surfaces tree to the
+                inspector: select a single space and its surfaces/sub-surfaces
+                — ``Space -> Surface -> SubSurface`` — are listed in the
+                Properties panel. Clicking a row highlights that exact surface
+                (in gold) in the 3D view, so you can see what each one is. Each
+                surface row shows its type and outside boundary condition; each
+                sub-surface row shows its type.
             property_dict: Optional ``{property_name: [allowed values]}``. Each
                 named additional Space property gets an editable dropdown in
                 the right-hand inspector, so clicking a space lets you assign
@@ -852,6 +865,7 @@ class Model(OsmObject):
         plan = render_floor_plan(
             self._os_obj, title=title, theme=theme,
             property_dict=normalized_props,
+            show_surfaces=show_surfaces,
         )
         plan.show()
 
