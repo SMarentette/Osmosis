@@ -134,6 +134,25 @@ class OsmObject:
         self._os_obj.addToThermalZone(OsmObject.unwrap(zone))
         return self
 
+    def add_generator(self, *generators) -> "OsmObject":
+        """Add one or more generators to this object. Returns self for chaining.
+
+        Wraps the SDK's ``addGenerator`` (e.g. on
+        ``ElectricLoadCenterDistribution``). Each generator may be a wrapped
+        Osmosis object or a raw SDK object.
+        """
+        if not hasattr(self._os_obj, "addGenerator"):
+            raise AttributeError(
+                f"Cannot add a generator to '{type(self).__name__}'"
+            )
+        for generator in generators:
+            if not self._os_obj.addGenerator(OsmObject.unwrap(generator)):
+                raise ValueError(
+                    f"OpenStudio rejected adding the generator to "
+                    f"'{type(self).__name__}'."
+                )
+        return self
+
     @property
     def is_zone_hvac_component(self) -> bool:
         """True when this object is any ZoneHVAC equipment type.

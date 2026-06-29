@@ -59,7 +59,7 @@ Escape hatch: `obj.raw` returns the underlying SWIG object for anything not yet 
 
 Osmosis converts `snake_case` to the SDK's camelCase/PascalCase, including acronym casing
 (`cop`→`COP`, `dx`→`DX`, `hvac`→`HVAC`, `vav`→`VAV`, `doas`→`DOAS`, `eer`→`EER`,
-`eir`→`EIR`, `erv`→`ERV`, `iplv`→`IPLV`, `piu`→`PIU`) and lowercase connector words
+`eir`→`EIR`, `erv`→`ERV`, `iplv`→`IPLV`, `piu`→`PIU`, `bipvt`→`BIPVT`) and lowercase connector words
 (`setpoint_at_outdoor_low_temperature` → `setSetpointatOutdoorLowTemperature`). If a setter
 seems to silently no-op, the underlying SDK method name is the thing to double-check.
 
@@ -177,6 +177,36 @@ rule = rs.add_rule(name="Summer Rule")
 for spm in model.setpoint_manager_outdoor_air_resets:
     spm.setpoint_at_outdoor_low_temperature = 28
     spm.setpoint_at_outdoor_high_temperature = 12
+```
+
+### On-site generation (PV / PVT / electric load center)
+
+`GeneratorPhotovoltaic` has no plain constructor, so `model.generator_photovoltaic.create()`
+builds it through the SDK `.simple()` factory (attaches a `PhotovoltaicPerformanceSimple`).
+`add_generator()` wraps the SDK's `addGenerator` (returns self for chaining).
+
+```python
+pv = model.generator_photovoltaic.create(surface=surface)
+
+inverter = model.electric_load_center_inverter_simple.create()
+elcd = model.electric_load_center_distribution.create(
+    electrical_buss_type="DirectCurrentWithInverter",
+    inverter=inverter,
+)
+elcd.add_generator(pv)                    # one or more; chainable
+
+# BIPVT photovoltaic-thermal collector on an outdoor-air intake
+oscm = model.surface_property_other_side_conditions_model.create()
+perf = model.solar_collector_performance_photovoltaic_thermal_bipvt.create(
+    boundary_conditions_model=oscm,
+    effective_plenum_gap_thickness_behind_pv_modules=0.1,
+)
+pvt = model.solar_collector_flat_plate_photovoltaic_thermal.create(
+    surface=surface,
+    generator_photovoltaic=pv,
+    solar_collector_performance=perf,     # create perf before pvt that references it
+)
+air_loop.add_to_outdoor_air_intake(pvt)
 ```
 
 ### Additional properties (custom metadata on any object)

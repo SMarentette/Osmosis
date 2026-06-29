@@ -65,6 +65,7 @@ from .zone_hvac import (
     ZoneHVACUnitVentilator,
     ZoneHVACWaterToAirHeatPump,
 )
+from .generator_photovoltaic import GeneratorPhotovoltaic
 from .fan_system_model import FanSystemModel
 from .curve_biquadratic import CurveBiquadratic
 from .coil_cooling_dx_single_speed import CoilCoolingDXSingleSpeed
@@ -158,6 +159,7 @@ __all__ = [
     "ZoneHVACUnitHeater",
     "ZoneHVACUnitVentilator",
     "ZoneHVACWaterToAirHeatPump",
+    "GeneratorPhotovoltaic",
     "FanSystemModel",
     "CoilCoolingDXSingleSpeed",
     "CoilHeatingDXSingleSpeed",

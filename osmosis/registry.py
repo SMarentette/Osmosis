@@ -13,6 +13,7 @@ _registry: dict[str, type] = {}
 _snake_registry: dict[str, str] = {}
 
 _PASCAL_ACRONYMS = {
+    "bipvt",
     "cop",
     "doas",
     "dx",
