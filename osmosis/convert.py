@@ -45,6 +45,7 @@ class Convert:
 
     MBH_TO_W = 1000 * BTU_PER_HOUR_TO_W  # MBh = thousand Btu/h
     W_TO_MBH = 1 / MBH_TO_W
+    MBH_TO_KW = MBH_TO_W / 1000.0
 
     TON_TO_W = 12000 * BTU_PER_HOUR_TO_W  # 1 ton = 12,000 Btu/h
     W_TO_TON = 1 / TON_TO_W
@@ -197,6 +198,10 @@ class Convert:
     @staticmethod
     def w_to_mbh(value: float) -> float:
         return value * Convert.W_TO_MBH
+
+    @staticmethod
+    def mbh_to_kw(mbh: float) -> float:
+        return mbh * Convert.MBH_TO_KW
 
     @staticmethod
     def ton_to_w(value: float) -> float:
