@@ -232,6 +232,15 @@ class Space(OsmObject):
             return
         setattr(props, _DHW_FEATURE, float(value))
 
+    @property
+    def thermal_zone(self):
+        """The ThermalZone this space belongs to, or None when unassigned."""
+        return wrap(OsmObject._optional_value(self._os_obj.thermalZone()))
+
+    @thermal_zone.setter
+    def thermal_zone(self, thermal_zone) -> None:
+        self._os_obj.setThermalZone(OsmObject.unwrap(thermal_zone))
+
     def reset_thermal_zone(self) -> None:
         """Clear the assigned thermal zone."""
         self._os_obj.resetThermalZone()

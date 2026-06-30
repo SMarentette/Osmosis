@@ -1,4 +1,6 @@
 """Wrapper for openstudio.model.ThermalZone"""
+import openstudio
+
 from .base import OsmObject
 from .registry import (
     register_custom_wrapper,
@@ -32,15 +34,34 @@ class ThermalZone(OsmObject):
         opt = self._os_obj.thermostatSetpointDualSetpoint()
         return wrap(opt.get()) if opt.is_initialized() else None
 
+    @thermostat.setter
+    def thermostat(self, thermostat) -> None:
+        """Assign a ThermostatSetpointDualSetpoint to this zone."""
+        self._os_obj.setThermostatSetpointDualSetpoint(OsmObject.unwrap(thermostat))
+
     @property
     def heating_thermostat_schedule(self):
         """The zone's heating setpoint temperature schedule, or None."""
         return self._thermostat_schedule("heatingSetpointTemperatureSchedule")
 
+    @heating_thermostat_schedule.setter
+    def heating_thermostat_schedule(self, schedule) -> None:
+        """Set the heating setpoint schedule, creating a thermostat if needed."""
+        self._ensure_thermostat().setHeatingSetpointTemperatureSchedule(
+            OsmObject.unwrap(schedule)
+        )
+
     @property
     def cooling_thermostat_schedule(self):
         """The zone's cooling setpoint temperature schedule, or None."""
         return self._thermostat_schedule("coolingSetpointTemperatureSchedule")
+
+    @cooling_thermostat_schedule.setter
+    def cooling_thermostat_schedule(self, schedule) -> None:
+        """Set the cooling setpoint schedule, creating a thermostat if needed."""
+        self._ensure_thermostat().setCoolingSetpointTemperatureSchedule(
+            OsmObject.unwrap(schedule)
+        )
 
     def _thermostat_schedule(self, accessor: str):
         opt = self._os_obj.thermostatSetpointDualSetpoint()
@@ -48,6 +69,17 @@ class ThermalZone(OsmObject):
             return None
         sched = getattr(opt.get(), accessor)()
         return wrap(sched.get()) if sched.is_initialized() else None
+
+    def _ensure_thermostat(self):
+        """Return the zone's dual-setpoint thermostat, creating one if absent."""
+        opt = self._os_obj.thermostatSetpointDualSetpoint()
+        if opt.is_initialized():
+            return opt.get()
+        thermostat = openstudio.model.ThermostatSetpointDualSetpoint(
+            self._os_obj.model()
+        )
+        self._os_obj.setThermostatSetpointDualSetpoint(thermostat)
+        return thermostat
 
     def outdoor_air_source(self):
         """The component supplying outdoor air to this zone.
