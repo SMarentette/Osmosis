@@ -250,3 +250,23 @@ class Convert:
     @staticmethod
     def cop_to_ieer(value: float) -> float:
         return value * Convert.COP_TO_IEER
+
+
+class Area(float):
+    """A floor area stored in square meters with imperial accessors.
+
+    Behaves as its m² float value everywhere a number is expected, while also
+    exposing ``.m2`` and ``.ft2`` for explicit, unit-tagged reads.
+    """
+
+    __slots__ = ()
+
+    @property
+    def m2(self) -> float:
+        """Area in square meters."""
+        return float(self)
+
+    @property
+    def ft2(self) -> float:
+        """Area in square feet."""
+        return Convert.m2_to_ft2(float(self))

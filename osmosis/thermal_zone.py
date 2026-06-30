@@ -2,6 +2,7 @@
 import openstudio
 
 from .base import OsmObject
+from .convert import Area
 from .registry import (
     register_custom_wrapper,
     register_snake_alias,
@@ -17,6 +18,29 @@ class ThermalZone(OsmObject):
     def spaces(self) -> list:
         """Wrapped spaces assigned to this thermal zone."""
         return self._wrap_sdk_result(list(self._os_obj.spaces()))
+
+    @property
+    def air_loops(self) -> list:
+        """Air loops (AirLoopHVAC) serving this zone, in connection order."""
+        return wrap_collection(self._os_obj.airLoopHVACs())
+
+    @property
+    def level_name(self) -> str | None:
+        """Name of the BuildingStory this zone sits on, or None when unset.
+
+        Resolved from the zone's spaces; returns the story name of the first
+        space that has one assigned.
+        """
+        for space in self._os_obj.spaces():
+            story = OsmObject._optional_value(space.buildingStory())
+            if story is not None:
+                return story.nameString() or None
+        return None
+
+    @property
+    def area(self) -> Area:
+        """Total floor area of the zone, with ``.m2`` and ``.ft2`` accessors."""
+        return Area(self._os_obj.floorArea())
 
     @property
     def equipment(self) -> list:
