@@ -109,6 +109,24 @@ def test_add_branch_accepts_osmosis_terminal_and_custom_priority():
     )
 
 
+def test_add_branch_keeps_zone_on_multiple_air_loops():
+    # A zone fed by both a primary AHU and a DOAS/ERV must stay on both loops.
+    # Plain addBranchForZone moves the zone, so adding it to the second loop
+    # would silently detach it from the first.
+    model = osmo.Model.new()
+    primary = model.air_loop.create(name="Primary AHU")
+    doas = model.air_loop.create(name="DOAS")
+    zone = model.thermal_zone.create(name="Zone 1")
+
+    primary.add_branch(zone, priority=2)
+    doas.add_branch(zone, priority=1)
+
+    served = sorted(loop.nameString() for loop in zone.raw.airLoopHVACs())
+    assert served == ["DOAS", "Primary AHU"]
+    assert [z.name for z in primary.thermal_zones] == ["Zone 1"]
+    assert [z.name for z in doas.thermal_zones] == ["Zone 1"]
+
+
 def test_vav_reheat_terminal_create_defaults_reheat_coil_and_attaches_to_loop():
     model = osmo.Model.new()
     air_loop = model.air_loop.create(name="Loop")

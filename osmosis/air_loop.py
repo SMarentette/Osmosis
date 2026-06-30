@@ -211,7 +211,19 @@ class AirLoopHVAC(OsmObject):
         return raw_terminal
 
     def _add_branch_for_zone(self, raw_zone, raw_terminal, priority: int):
-        if not self._os_obj.addBranchForZone(raw_zone, raw_terminal):
+        # addBranchForZone moves the zone: adding it to a second loop silently
+        # detaches it from the first. multiAddBranchForZone keeps the zone on
+        # every loop it is already serving, so a zone can be fed by both a DOAS
+        # / ERV and a primary AHU at once. Use it whenever the zone is already
+        # on at least one air loop; fall back to the plain add otherwise so the
+        # first attachment behaves exactly as before.
+        already_served = len(raw_zone.airLoopHVACs()) > 0
+        add_branch = (
+            self._os_obj.multiAddBranchForZone
+            if already_served
+            else self._os_obj.addBranchForZone
+        )
+        if not add_branch(raw_zone, raw_terminal):
             raise ValueError("OpenStudio rejected adding the zone branch.")
 
         if not raw_zone.setCoolingPriority(raw_terminal, priority):
