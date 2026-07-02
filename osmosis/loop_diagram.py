@@ -2372,7 +2372,11 @@ _JS = r"""
     var c = CONV[unit];
     if (!c) return null;
     var entry = (mode === 1) ? c.si : c.ip;
-    if (mode === 2 && unit === 'm3/s' && c.ip_w && /water|flow.*rate/i.test(fname))
+    // m3/s is air (CFM) or water (GPM). Air fields always name "air" (e.g.
+    // "Design Maximum Air Flow Rate"), so route to GPM only for a water-named
+    // field or a generic pump/plant "flow rate" that isn't air.
+    if (mode === 2 && unit === 'm3/s' && c.ip_w
+        && !/air/i.test(fname) && /water|flow.*rate/i.test(fname))
       entry = c.ip_w;
     return entry || null;
   }}

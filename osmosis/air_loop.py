@@ -325,6 +325,21 @@ class AirLoopHVAC(OsmObject):
         return wrap(raw) if raw is not None else None
 
     @property
+    def oa_controller(self):
+        """The ControllerOutdoorAir on this loop's OA system, or None.
+
+        Convenience accessor so calling code can reach the OA controller
+        directly off the air loop::
+
+            oa_controller = rtu.oa_controller  # rtu is an AirLoopHVAC
+            oa_controller.minimum_outdoor_air_flow_rate = 0.0
+        """
+        raw = self._outdoor_air_system_raw()
+        if raw is None:
+            return None
+        return wrap(raw.getControllerOutdoorAir())
+
+    @property
     def outdoor_air_components(self) -> list[OsmObject]:
         """Equipment on the outdoor-air intake stream, inlet first (no nodes)."""
         raw = self._outdoor_air_system_raw()

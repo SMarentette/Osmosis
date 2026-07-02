@@ -277,7 +277,28 @@ class ZoneHVACIdealLoadsAirSystem(ZoneHVACComponent):
 
 @register_custom_wrapper("ZoneHVACLowTempRadiantVarFlow")
 class ZoneHVACLowTempRadiantVarFlow(ZoneHVACComponent):
-    """Low-temperature variable-flow hydronic radiant system."""
+    """Low-temperature variable-flow hydronic radiant system.
+
+    ``heating_coil`` (CoilHeatingLowTempRadiantVarFlow) and ``cooling_coil``
+    (CoilCoolingLowTempRadiantVarFlow) are both optional — a floor may be
+    heating-only, cooling-only, or both. Any coil's control temperature
+    schedule must use Temperature-typed ScheduleTypeLimits.
+    """
+
+    @classmethod
+    def _create_raw_for_manager(cls, raw_model, name, kwargs: dict):
+        # Build via the model-only SDK constructor and attach whichever coils
+        # were supplied; the 4-arg constructor would force a cooling coil.
+        schedule = cls._schedule(raw_model, kwargs)
+        radiant = openstudio.model.ZoneHVACLowTempRadiantVarFlow(raw_model)
+        radiant.setAvailabilitySchedule(schedule)
+        heating_coil = kwargs.pop("heating_coil", None)
+        if heating_coil is not None:
+            radiant.setHeatingCoil(OsmObject.unwrap(heating_coil))
+        cooling_coil = kwargs.pop("cooling_coil", None)
+        if cooling_coil is not None:
+            radiant.setCoolingCoil(OsmObject.unwrap(cooling_coil))
+        return radiant
 
 
 @register_custom_wrapper("ZoneHVACTerminalUnitVariableRefrigerantFlow")

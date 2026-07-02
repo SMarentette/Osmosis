@@ -37,30 +37,71 @@ class Space(OsmObject):
 
     @lighting_power_per_floor_area.setter
     def lighting_power_per_floor_area(self, value: float) -> None:
-        """Set lighting power density (W/m²) for this space.
+        """Override this space's lighting power density (W/m²) in place.
 
-        Delegates to the SDK's ``setLightingPowerPerFloorArea``, which gives the
-        space its own dedicated Lights + LightsDefinition at the requested
-        density. This is per-space: it does not mutate a LightsDefinition that
-        may be shared across spaces (e.g. one inherited from a SpaceType), so
-        setting one space never changes another.
+        Replaces the space's lighting with a single space-level ``Lights`` load
+        at the requested density **without cloning the space type**. The SDK's
+        ``setLightingPowerPerFloorArea`` gives each overridden space its own copy
+        of the space type in order to strip the inherited lights, which litters
+        the model with duplicate space types when applied across many spaces.
 
-        The new Lights object the SDK creates has no schedule, which makes
-        EnergyPlus fail ("Missing required property 'schedule_name'"). So the
-        existing lighting schedule is carried over — from the space's own lights
-        or its space type's lights — falling back to the model's always-on
-        discrete schedule when there was none.
+        Instead, any lighting inherited from the (shared) space type is first
+        pushed down to the space level for every space that uses that type — so
+        their totals are unchanged — and then removed from the type. After that
+        each space owns its lighting outright, so this one is set to ``value``
+        with no new space types created.
+
+        The lighting schedule is preserved (from the space's own lights or its
+        space type's), falling back to the model's always-on discrete schedule.
         """
-        existing_schedule = self._existing_lights_schedule()
-        if not self._os_obj.setLightingPowerPerFloorArea(float(value)):
+        model = self._os_obj.model()
+        schedule = self._existing_lights_schedule() or model.alwaysOnDiscreteSchedule()
+
+        # Detach lighting from the shared space type so overriding this one space
+        # does not require a per-space space-type clone.
+        self._detach_space_type_lights()
+
+        for lights in list(self._os_obj.lights()):
+            lights.remove()
+
+        definition = openstudio.model.LightsDefinition(model)
+        definition.setName(f"{self.name} Lights Definition")
+        if not definition.setWattsperSpaceFloorArea(float(value)):
+            definition.remove()
             raise ValueError(
                 f"Could not set lighting power per floor area to {value!r} "
                 f"on space {self.name!r}."
             )
-        schedule = existing_schedule or self._os_obj.model().alwaysOnDiscreteSchedule()
-        for lights in self._os_obj.lights():
-            if not lights.schedule().is_initialized():
-                lights.setSchedule(schedule)
+        lights = openstudio.model.Lights(definition)
+        lights.setName(f"{self.name} Lights")
+        lights.setSchedule(schedule)
+        lights.setSpace(self._os_obj)
+
+    def _detach_space_type_lights(self) -> None:
+        """Move space-type lighting down to the space level, then strip the type.
+
+        Cloning the space type's ``Lights`` onto each of its spaces keeps every
+        space's lighting total intact while freeing callers to override any one
+        space without cloning the type itself. A no-op when the space has no
+        space type or the type carries no lights (nothing to detach). Runs once
+        per type: the first override migrates it, later overrides find it empty.
+        """
+        space_type = OsmObject._optional_value(self._os_obj.spaceType())
+        if space_type is None:
+            return
+        type_lights = list(space_type.lights())
+        if not type_lights:
+            return
+
+        model = self._os_obj.model()
+        for space in space_type.spaces():
+            if space.handle() == self._os_obj.handle():
+                continue  # this space's lighting is about to be replaced
+            for type_light in type_lights:
+                moved = type_light.clone(model).to_Lights().get()
+                moved.setSpace(space)
+        for type_light in type_lights:
+            type_light.remove()
 
     def _existing_lights_schedule(self):
         """The schedule of the space's first scheduled Lights, or its space
