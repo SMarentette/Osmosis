@@ -36,7 +36,7 @@ from .people import People
 from .lights import Lights
 from .electric_equipment import ElectricEquipment
 from .weather_file import WeatherFile
-from .air_loop import AirLoopHVAC
+from .air_loop import AirLoopHVAC, SystemOutdoorAirMethod
 from .controller_outdoor_air import ControllerOutdoorAir
 from .air_terminal import AirTerminalSingleDuctVAVReheat
 from .plant_loop import PlantLoop
@@ -132,6 +132,7 @@ __all__ = [
     "Lights",
     "ElectricEquipment",
     "AirLoopHVAC",
+    "SystemOutdoorAirMethod",
     "ControllerOutdoorAir",
     "AirTerminalSingleDuctVAVReheat",
     "PlantLoop",

@@ -2,6 +2,7 @@ import xml.dom.minidom as minidom
 
 import openstudio
 import osmosis as osmo
+import pytest
 from osmosis.air_loop import MermaidDiagram
 from osmosis.loop_diagram import render_air_loop
 
@@ -337,6 +338,92 @@ def test_air_loop_add_erv_creates_oa_system_when_missing():
         comp.iddObjectType().valueDescription() == "OS:AirLoopHVAC:OutdoorAirSystem"
         for comp in loop.raw.supplyComponents()
     )
+
+
+def _mech_vent_controller(loop):
+    oa_system = loop.raw.airLoopHVACOutdoorAirSystem().get()
+    return oa_system.getControllerOutdoorAir().controllerMechanicalVentilation()
+
+
+def test_air_loop_add_dcv_enables_dcv_and_sets_method():
+    model = osmo.Model.new()
+    loop = model.air_loop.create(name="Main Loop")
+
+    result = loop.add_dcv(
+        osmo.SystemOutdoorAirMethod.PROPORTIONAL_CONTROL_BASED_ON_OCCUPANCY_SCHEDULE
+    )
+
+    assert result is loop  # chainable
+    mech_vent = _mech_vent_controller(loop)
+    assert mech_vent.demandControlledVentilation() is True
+    assert mech_vent.systemOutdoorAirMethod() == "ProportionalControlBasedOnOccupancySchedule"
+
+
+def test_air_loop_add_dcv_creates_oa_system_when_missing():
+    model = osmo.Model.new()
+    loop = model.air_loop.create(name="Main Loop")
+
+    loop.add_dcv()
+
+    assert loop.raw.airLoopHVACOutdoorAirSystem().is_initialized()
+    assert _mech_vent_controller(loop).demandControlledVentilation() is True
+
+
+def test_air_loop_add_dcv_leaves_method_unchanged_when_omitted():
+    model = osmo.Model.new()
+    loop = model.air_loop.create(name="Main Loop")
+    controller_oa = openstudio.model.ControllerOutdoorAir(model.raw)
+    controller_mech_vent = openstudio.model.ControllerMechanicalVentilation(model.raw)
+    controller_mech_vent.setSystemOutdoorAirMethod("ZoneSum")
+    oa_system = openstudio.model.AirLoopHVACOutdoorAirSystem(model.raw)
+    loop.add_outdoor_air(oa_system, controller_oa, controller_mech_vent)
+
+    loop.add_dcv()
+
+    mech_vent = _mech_vent_controller(loop)
+    assert mech_vent.demandControlledVentilation() is True
+    assert mech_vent.systemOutdoorAirMethod() == "ZoneSum"
+
+
+def test_system_outdoor_air_method_enum_values_are_valid():
+    valid = set(
+        openstudio.model.ControllerMechanicalVentilation.systemOutdoorAirMethodValues()
+    )
+    for method in osmo.SystemOutdoorAirMethod:
+        assert method.value in valid
+
+
+def test_add_dcv_with_co2_method_enables_zone_air_contaminant_balance():
+    # CO2-driven methods fatal in EnergyPlus unless the zone CO2 balance is on.
+    model = osmo.Model.new()
+    loop = model.air_loop.create(name="Main Loop")
+
+    loop.add_dcv(
+        osmo.SystemOutdoorAirMethod.PROPORTIONAL_CONTROL_BASED_ON_OCCUPANCY_SCHEDULE
+    )
+
+    balance = model.raw.getZoneAirContaminantBalance()
+    assert balance.carbonDioxideConcentration() is True
+    assert balance.outdoorCarbonDioxideSchedule().is_initialized()
+
+
+def test_add_dcv_non_co2_method_does_not_enable_contaminant_balance():
+    model = osmo.Model.new()
+    loop = model.air_loop.create(name="Main Loop")
+
+    loop.add_dcv(osmo.SystemOutdoorAirMethod.ZONE_SUM)
+
+    assert model.raw.getZoneAirContaminantBalance().carbonDioxideConcentration() is False
+
+
+def test_add_dcv_rejects_generic_contaminant_method():
+    model = osmo.Model.new()
+    loop = model.air_loop.create(name="Main Loop")
+
+    with pytest.raises(ValueError, match="generic-contaminant"):
+        loop.add_dcv(
+            osmo.SystemOutdoorAirMethod.INDOOR_AIR_QUALITY_PROCEDURE_GENERIC_CONTAMINANT
+        )
 
 
 def test_mermaid_diagram_has_notebook_display_representations():

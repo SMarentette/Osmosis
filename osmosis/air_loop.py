@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from enum import Enum
+
 import openstudio
 
 from .base import OsmObject
@@ -14,6 +16,81 @@ from .mermaid import (
     _is_oa_system,
     _cast,
 )
+
+
+class SystemOutdoorAirMethod(Enum):
+    """How a Controller:MechanicalVentilation combines zone ventilation into a
+    single system outdoor-air rate.
+
+    Each member's value is the exact string OpenStudio expects. Pass a member to
+    :meth:`AirLoopHVAC.add_dcv` to set the method while enabling demand
+    controlled ventilation::
+
+        loop.add_dcv(SystemOutdoorAirMethod.PROPORTIONAL_CONTROL_BASED_ON_OCCUPANCY_SCHEDULE)
+    """
+
+    #: Sum each zone's required outdoor air; no diversity credit.
+    ZONE_SUM = "ZoneSum"
+    #: ASHRAE 62.1 Ventilation Rate Procedure (accounts for system efficiency).
+    VENTILATION_RATE_PROCEDURE = "Standard62.1VentilationRateProcedure"
+    #: 62.1 VRP with an upper limit applied.
+    VENTILATION_RATE_PROCEDURE_WITH_LIMIT = "Standard62.1VentilationRateProcedureWithLimit"
+    #: 62.1 Indoor Air Quality Procedure (CO2 based).
+    INDOOR_AIR_QUALITY_PROCEDURE = "IndoorAirQualityProcedure"
+    #: IAQP driven by a generic contaminant rather than CO2.
+    INDOOR_AIR_QUALITY_PROCEDURE_GENERIC_CONTAMINANT = "IndoorAirQualityProcedureGenericContaminant"
+    #: IAQP combining CO2 and generic contaminant control.
+    INDOOR_AIR_QUALITY_PROCEDURE_COMBINED = "IndoorAirQualityProcedureCombined"
+    #: Modulate proportionally to the zone occupancy schedule.
+    PROPORTIONAL_CONTROL_BASED_ON_OCCUPANCY_SCHEDULE = "ProportionalControlBasedOnOccupancySchedule"
+    #: Modulate proportionally to design occupancy.
+    PROPORTIONAL_CONTROL_BASED_ON_DESIGN_OCCUPANCY = "ProportionalControlBasedOnDesignOccupancy"
+    #: Modulate proportionally to the design outdoor-air rate.
+    PROPORTIONAL_CONTROL_BASED_ON_DESIGN_OA_RATE = "ProportionalControlBasedOnDesignOARate"
+
+
+# EnergyPlus fatals out unless the model carries the contaminant simulation a
+# method depends on. The IAQP and ProportionalControl families drive outdoor air
+# off the zone CO2 balance, so they need a ZoneAirContaminantBalance with
+# ``Carbon Dioxide Concentration = Yes``.
+_CO2_METHODS = frozenset(
+    {
+        SystemOutdoorAirMethod.INDOOR_AIR_QUALITY_PROCEDURE,
+        SystemOutdoorAirMethod.INDOOR_AIR_QUALITY_PROCEDURE_COMBINED,
+        SystemOutdoorAirMethod.PROPORTIONAL_CONTROL_BASED_ON_OCCUPANCY_SCHEDULE,
+        SystemOutdoorAirMethod.PROPORTIONAL_CONTROL_BASED_ON_DESIGN_OCCUPANCY,
+        SystemOutdoorAirMethod.PROPORTIONAL_CONTROL_BASED_ON_DESIGN_OA_RATE,
+    }
+)
+
+# These additionally need a generic-contaminant simulation, which the current
+# OpenStudio ZoneAirContaminantBalance API does not expose, so they cannot be
+# made simulatable through this wrapper.
+_GENERIC_CONTAMINANT_METHODS = frozenset(
+    {
+        SystemOutdoorAirMethod.INDOOR_AIR_QUALITY_PROCEDURE_GENERIC_CONTAMINANT,
+        SystemOutdoorAirMethod.INDOOR_AIR_QUALITY_PROCEDURE_COMBINED,
+    }
+)
+
+# EnergyPlus default outdoor CO2 level (ppm) used for the outdoor CO2 schedule.
+_DEFAULT_OUTDOOR_CO2_PPM = 400.0
+
+
+def _enable_co2_simulation(raw_model):
+    """Turn on the zone CO2 balance so CO2-driven ventilation methods can run.
+
+    Sets ``Carbon Dioxide Concentration = Yes`` on the model's unique
+    ZoneAirContaminantBalance and gives it a constant outdoor CO2 schedule when
+    one is not already assigned. Idempotent.
+    """
+    balance = raw_model.getZoneAirContaminantBalance()
+    balance.setCarbonDioxideConcentration(True)
+    if not balance.outdoorCarbonDioxideSchedule().is_initialized():
+        schedule = openstudio.model.ScheduleConstant(raw_model)
+        schedule.setName(f"Outdoor CO2 {_DEFAULT_OUTDOOR_CO2_PPM:.0f} ppm")
+        schedule.setValue(_DEFAULT_OUTDOOR_CO2_PPM)
+        balance.setOutdoorCarbonDioxideSchedule(schedule)
 
 
 def _attach_erv_to_oa_system(
@@ -273,6 +350,71 @@ class AirLoopHVAC(OsmObject):
             loop_name,
         )
         return wrap(erv)
+
+    def add_dcv(
+        self,
+        method: SystemOutdoorAirMethod | None = None,
+        name: str | None = None,
+    ) -> "AirLoopHVAC":
+        """Enable demand controlled ventilation (DCV) on this loop's OA system.
+
+        DCV turns on the ``Demand Controlled Ventilation`` flag of the
+        Controller:MechanicalVentilation so outdoor air is modulated with
+        occupancy, cutting the amount of outdoor air conditioned during
+        low-occupancy hours. An outdoor-air system is created when one does not
+        already exist.
+
+        Args:
+            method: Optional :class:`SystemOutdoorAirMethod` setting how the
+                controller combines each zone's ventilation requirement. Leave
+                ``None`` to keep the model's existing method.
+            name: Optional label used when an OA system has to be created.
+
+        DCV only affects results when the zones served by the loop have a
+        DesignSpecification:OutdoorAir with a non-zero per-person rate.
+
+            loop.add_dcv(SystemOutdoorAirMethod.PROPORTIONAL_CONTROL_BASED_ON_OCCUPANCY_SCHEDULE)
+
+        The CO2-driven methods (the IAQP and ProportionalControl families) only
+        run in EnergyPlus when the model's zone CO2 balance is enabled, so this
+        method turns that on automatically. The generic-contaminant methods
+        cannot be made simulatable through the OpenStudio API and raise instead
+        of producing an EnergyPlus fatal.
+
+        Returns:
+            This air loop for chaining.
+
+        Raises:
+            ValueError: if OpenStudio rejects the change, or the method requires
+                a generic-contaminant simulation that OpenStudio cannot model.
+        """
+        raw_oa_system = self._ensure_oa_system(name)
+        raw_model = raw_oa_system.model()
+        mech_vent = raw_oa_system.getControllerOutdoorAir().controllerMechanicalVentilation()
+
+        if method in _GENERIC_CONTAMINANT_METHODS:
+            raise ValueError(
+                f"{method.value!r} requires a generic-contaminant simulation that "
+                "the OpenStudio ZoneAirContaminantBalance API does not expose, so "
+                "it cannot be enabled through add_dcv. Choose a CO2-based method "
+                "such as ProportionalControlBasedOnOccupancySchedule."
+            )
+
+        if not mech_vent.setDemandControlledVentilation(True):
+            raise ValueError(
+                "OpenStudio rejected enabling demand controlled ventilation."
+            )
+        if method is not None:
+            if not mech_vent.setSystemOutdoorAirMethod(method.value):
+                raise ValueError(
+                    "OpenStudio rejected the system outdoor air method "
+                    f"{method.value!r}."
+                )
+            # These methods drive ventilation off the zone CO2 balance; without
+            # it EnergyPlus terminates with a severe error at input processing.
+            if method in _CO2_METHODS:
+                _enable_co2_simulation(raw_model)
+        return self
 
     def add_to_outdoor_air_intake(self, *components) -> "AirLoopHVAC":
         """Add components along the outdoor-air intake path in argument order.
