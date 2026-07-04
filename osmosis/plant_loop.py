@@ -92,6 +92,13 @@ class PlantLoop(OsmObject):
         return self
 
     @property
+    def pumps(self) -> list[OsmObject]:
+        """Get all pumps on this plant loop (supply side)."""
+        return [
+            c for c in self.supply_components if "Pump" in _idd_type(c._os_obj)
+        ]
+
+    @property
     def supply_components(self) -> list[OsmObject]:
         """Get all supply-side plant loop components."""
         return wrap_collection(self._os_obj.supplyComponents())
