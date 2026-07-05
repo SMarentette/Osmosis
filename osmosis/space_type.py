@@ -15,6 +15,64 @@ class SpaceType(OsmObject):
     """Pythonic wrapper for openstudio.model.SpaceType"""
 
     @property
+    def lighting_power_density(self) -> float:
+        """Lighting power density (W/m²) resolved across this type's loads.
+
+        0.0 when the type carries no lighting. (SpaceType's SDK getter returns an
+        optional; this unwraps it to a plain float.)
+        """
+        return self._density(self._os_obj.lightingPowerPerFloorArea())
+
+    @lighting_power_density.setter
+    def lighting_power_density(self, value: float) -> None:
+        """Replace this type's lighting with a single Lights load at ``value`` W/m²."""
+        if not self._os_obj.setLightingPowerPerFloorArea(float(value)):
+            raise ValueError(
+                f"Could not set lighting power density to {value!r} "
+                f"on space type {self.name!r}."
+            )
+
+    @property
+    def equipment_power_density(self) -> float:
+        """Electric equipment power density (W/m²) across this type's loads.
+
+        0.0 when the type carries no electric equipment.
+        """
+        return self._density(self._os_obj.electricEquipmentPowerPerFloorArea())
+
+    @equipment_power_density.setter
+    def equipment_power_density(self, value: float) -> None:
+        """Replace this type's electric equipment with a single load at ``value`` W/m²."""
+        if not self._os_obj.setElectricEquipmentPowerPerFloorArea(float(value)):
+            raise ValueError(
+                f"Could not set equipment power density to {value!r} "
+                f"on space type {self.name!r}."
+            )
+
+    @property
+    def occupancy_density(self) -> float:
+        """Occupancy density (people/m²) across this type's People loads.
+
+        0.0 when the type carries no people.
+        """
+        return self._density(self._os_obj.peoplePerFloorArea())
+
+    @staticmethod
+    def _density(optional) -> float:
+        """Unwrap a SpaceType density OptionalDouble to a plain float (0.0 if unset)."""
+        value = OsmObject._optional_value(optional)
+        return float(value) if value is not None else 0.0
+
+    @occupancy_density.setter
+    def occupancy_density(self, value: float) -> None:
+        """Replace this type's People with a single load at ``value`` people/m²."""
+        if not self._os_obj.setPeoplePerFloorArea(float(value)):
+            raise ValueError(
+                f"Could not set occupancy density to {value!r} "
+                f"on space type {self.name!r}."
+            )
+
+    @property
     def dhw_load(self) -> float | None:
         """Domestic hot water load in W per person.
 
