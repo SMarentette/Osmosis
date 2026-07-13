@@ -37,10 +37,6 @@ class SystemOutdoorAirMethod(Enum):
     VENTILATION_RATE_PROCEDURE_WITH_LIMIT = "Standard62.1VentilationRateProcedureWithLimit"
     #: 62.1 Indoor Air Quality Procedure (CO2 based).
     INDOOR_AIR_QUALITY_PROCEDURE = "IndoorAirQualityProcedure"
-    #: IAQP driven by a generic contaminant rather than CO2.
-    INDOOR_AIR_QUALITY_PROCEDURE_GENERIC_CONTAMINANT = "IndoorAirQualityProcedureGenericContaminant"
-    #: IAQP combining CO2 and generic contaminant control.
-    INDOOR_AIR_QUALITY_PROCEDURE_COMBINED = "IndoorAirQualityProcedureCombined"
     #: Modulate proportionally to the zone occupancy schedule.
     PROPORTIONAL_CONTROL_BASED_ON_OCCUPANCY_SCHEDULE = "ProportionalControlBasedOnOccupancySchedule"
     #: Modulate proportionally to design occupancy.
@@ -56,20 +52,9 @@ class SystemOutdoorAirMethod(Enum):
 _CO2_METHODS = frozenset(
     {
         SystemOutdoorAirMethod.INDOOR_AIR_QUALITY_PROCEDURE,
-        SystemOutdoorAirMethod.INDOOR_AIR_QUALITY_PROCEDURE_COMBINED,
         SystemOutdoorAirMethod.PROPORTIONAL_CONTROL_BASED_ON_OCCUPANCY_SCHEDULE,
         SystemOutdoorAirMethod.PROPORTIONAL_CONTROL_BASED_ON_DESIGN_OCCUPANCY,
         SystemOutdoorAirMethod.PROPORTIONAL_CONTROL_BASED_ON_DESIGN_OA_RATE,
-    }
-)
-
-# These additionally need a generic-contaminant simulation, which the current
-# OpenStudio ZoneAirContaminantBalance API does not expose, so they cannot be
-# made simulatable through this wrapper.
-_GENERIC_CONTAMINANT_METHODS = frozenset(
-    {
-        SystemOutdoorAirMethod.INDOOR_AIR_QUALITY_PROCEDURE_GENERIC_CONTAMINANT,
-        SystemOutdoorAirMethod.INDOOR_AIR_QUALITY_PROCEDURE_COMBINED,
     }
 )
 
@@ -377,28 +362,17 @@ class AirLoopHVAC(OsmObject):
 
         The CO2-driven methods (the IAQP and ProportionalControl families) only
         run in EnergyPlus when the model's zone CO2 balance is enabled, so this
-        method turns that on automatically. The generic-contaminant methods
-        cannot be made simulatable through the OpenStudio API and raise instead
-        of producing an EnergyPlus fatal.
+        method turns that on automatically.
 
         Returns:
             This air loop for chaining.
 
         Raises:
-            ValueError: if OpenStudio rejects the change, or the method requires
-                a generic-contaminant simulation that OpenStudio cannot model.
+            ValueError: if OpenStudio rejects the change.
         """
         raw_oa_system = self._ensure_oa_system(name)
         raw_model = raw_oa_system.model()
         mech_vent = raw_oa_system.getControllerOutdoorAir().controllerMechanicalVentilation()
-
-        if method in _GENERIC_CONTAMINANT_METHODS:
-            raise ValueError(
-                f"{method.value!r} requires a generic-contaminant simulation that "
-                "the OpenStudio ZoneAirContaminantBalance API does not expose, so "
-                "it cannot be enabled through add_dcv. Choose a CO2-based method "
-                "such as ProportionalControlBasedOnOccupancySchedule."
-            )
 
         if not mech_vent.setDemandControlledVentilation(True):
             raise ValueError(

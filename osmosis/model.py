@@ -50,6 +50,21 @@ class Model(OsmObject):
             return model
         raise ValueError(f"Could not load model from {path}")
 
+    def clone(self) -> "Model":
+        """Return a deep, independent copy of this model.
+
+        The clone shares no objects with the original, so mutating one leaves
+        the other untouched — useful for running a base model through several
+        variants (e.g. one per DCV method) without re-loading it each time::
+
+            for dcv_type in dcv_types:
+                variant = model.clone()
+                apply_dcv(variant, dcv_type)
+                run(variant)
+        """
+        cloned = self._os_obj.clone(True).to_Model()
+        return Model(cloned)
+
     @property
     def building(self) -> "Building":
         """The model's Building singleton, wrapped as a typed Building object."""
@@ -456,7 +471,51 @@ class Model(OsmObject):
         if name:
             equipment.name = name
         return equipment
-    
+
+    def add_exterior_lights(
+        self,
+        design_level_w: float,
+        name: str | None = None,
+        *,
+        control_option: str = "AstronomicalClock",
+        end_use_subcategory: str = "Exterior Lighting",
+        schedule=None,
+    ) -> OsmObject:
+        """Create an ExteriorLights load driven at a fixed design level (W).
+
+        Builds an ``ExteriorLightsDefinition`` at ``design_level_w`` watts and an
+        ``ExteriorLights`` that references it. The lights run on ``schedule``
+        when supplied (an Osmosis or raw SDK schedule), otherwise on the model's
+        always-on discrete schedule.
+
+        Args:
+            design_level_w: Installed exterior lighting power, in watts.
+            name: Name for the ExteriorLights; its definition is named
+                ``"<name> Definition"``. Omit to keep the SDK defaults.
+            control_option: ``"AstronomicalClock"`` or ``"ScheduleNameOnly"``.
+            end_use_subcategory: End-use subcategory tag used in reporting.
+            schedule: Schedule controlling the lights; defaults to always-on.
+
+        Returns:
+            The wrapped ExteriorLights object.
+        """
+        definition = openstudio.model.ExteriorLightsDefinition(self._os_obj)
+        definition.setDesignLevel(float(design_level_w))
+        if name:
+            definition.setName(f"{name} Definition")
+
+        if schedule is None:
+            raw_schedule = self._os_obj.alwaysOnDiscreteSchedule()
+        else:
+            raw_schedule = OsmObject.unwrap(schedule)
+
+        lights = openstudio.model.ExteriorLights(definition, raw_schedule)
+        if name:
+            lights.setName(name)
+        lights.setControlOption(control_option)
+        lights.setEndUseSubcategory(end_use_subcategory)
+        return wrap(lights)
+
     @property
     def weather_file(self) -> "WeatherFile | None":
         """Return the model's WeatherFile, or None if not set."""

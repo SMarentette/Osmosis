@@ -416,16 +416,6 @@ def test_add_dcv_non_co2_method_does_not_enable_contaminant_balance():
     assert model.raw.getZoneAirContaminantBalance().carbonDioxideConcentration() is False
 
 
-def test_add_dcv_rejects_generic_contaminant_method():
-    model = osmo.Model.new()
-    loop = model.air_loop.create(name="Main Loop")
-
-    with pytest.raises(ValueError, match="generic-contaminant"):
-        loop.add_dcv(
-            osmo.SystemOutdoorAirMethod.INDOOR_AIR_QUALITY_PROCEDURE_GENERIC_CONTAMINANT
-        )
-
-
 def test_mermaid_diagram_has_notebook_display_representations():
     diagram = MermaidDiagram(
         "graph TD\n    A --> B",
