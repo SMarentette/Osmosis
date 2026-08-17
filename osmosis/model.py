@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, overload
 import openstudio
 
 from .base import OsmObject
-from .registry import get_wrapper_for_snake, wrap, wrap_collection
+from .registry import get_wrapper_for_snake, resolve_sdk_class, wrap, wrap_collection
 from .manager import ComponentManager, _names_match
 from .space_type import SpaceType
 from .default_schedule_set import DefaultScheduleSet
@@ -649,7 +649,8 @@ class Model(OsmObject):
             object_type: A wrapper class (e.g. ``Space``), a model attribute
                 name, SDK type name, manager, or iterable collection. Examples:
                 ``Space``, "plant_loop", "schedule_ruleset", or
-                model.schedule_rulesets.
+                model.schedule_rulesets.  Pass ``OsmObject`` (or "*") to search
+                every object in the model regardless of type.
             name: Object name to match.
             case_sensitive: Match names exactly by default.
         """
@@ -682,6 +683,8 @@ class Model(OsmObject):
             case_sensitive=case_sensitive,
         )
         if obj is None:
+            if self._is_wildcard_type(object_type):
+                raise KeyError(f"No object named {name!r} was found in the model")
             if isinstance(object_type, str):
                 type_name = object_type
             elif isinstance(object_type, type):
@@ -729,6 +732,11 @@ class Model(OsmObject):
         return result
 
     def _objects_for_name_query(self, object_type) -> Iterable:
+        # OsmObject itself (or "*") is a wildcard: search the whole model, which
+        # reaches types with no collection of their own (e.g. surfaces).
+        if self._is_wildcard_type(object_type):
+            return self.iter_all_objects()
+
         # Accept a wrapper class (e.g. Space / OsmObject.Space) by its SDK name.
         if isinstance(object_type, type) and issubclass(object_type, OsmObject):
             object_type = object_type.__name__
@@ -747,6 +755,13 @@ class Model(OsmObject):
             "or iterable collection"
         )
 
+    @staticmethod
+    def _is_wildcard_type(object_type) -> bool:
+        """True for the tokens that mean "any type": ``OsmObject`` and "*"."""
+        if object_type is OsmObject:
+            return True
+        return isinstance(object_type, str) and object_type.strip() in ("*", "OsmObject")
+
     def _resolve_name_query_target(self, object_type: str):
         snake_name = self._type_name_to_snake(object_type)
         candidates = [snake_name]
@@ -764,14 +779,59 @@ class Model(OsmObject):
 
         for candidate in candidates:
             try:
-                return getattr(self, candidate)
-            except AttributeError:
+                target = getattr(self, candidate)
+            except (AttributeError, TypeError):
                 continue
+            if self._is_name_query_collection(target):
+                return target
+
+        # No Osmosis collection for this type: fall back to the SDK's own type
+        # list, so any OpenStudio type is reachable by name (e.g. "Surface").
+        objects = self._objects_of_sdk_type(object_type)
+        if objects is not None:
+            return objects
 
         raise AttributeError(
             f"'{type(self).__name__}' has no named object collection "
             f"or manager for '{object_type}'"
         )
+
+    @staticmethod
+    def _is_name_query_collection(target) -> bool:
+        """True when a resolved attribute can be scanned for named objects.
+
+        Attribute access on a Model can return an SDK method that still needs
+        arguments (``model.surface`` -> ``_getSurface(handle)``); those are not
+        collections and must not end the search.
+        """
+        if isinstance(target, ComponentManager):
+            return True
+        return isinstance(target, Iterable) and not isinstance(target, (str, bytes))
+
+    def _objects_of_sdk_type(self, type_name: str) -> list[OsmObject] | None:
+        """Wrapped objects of one SDK type, or None when the type is unknown."""
+        sdk_class = resolve_sdk_class(type_name)
+        if sdk_class is None:
+            return None
+        try:
+            idd_type = sdk_class.iddObjectType()
+        except Exception:
+            return None
+        return [
+            wrap(obj)
+            for obj in self._os_obj.modelObjects()
+            if obj.iddObjectType() == idd_type
+        ]
+
+    @property
+    def all_objects(self) -> list[OsmObject]:
+        """Every object in the model, wrapped as its concrete Osmosis type."""
+        return list(self.iter_all_objects())
+
+    def iter_all_objects(self) -> Iterable[OsmObject]:
+        """Yield every object in the model, wrapped, without building a list."""
+        for obj in self._os_obj.modelObjects():
+            yield wrap(obj)
 
     @staticmethod
     def _type_name_to_snake(name: str) -> str:

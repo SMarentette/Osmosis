@@ -79,6 +79,8 @@ class OsmObject:
     _getter_maps: dict[type, dict[str, str]] = {}
     _setter_maps: dict[type, dict[str, str]] = {}
     _autosize_maps: dict[type, dict[str, str]] = {}
+    # Per-SDK-type map from a method name to whether calling it needs arguments.
+    _arg_required_maps: dict[type, dict[str, bool]] = {}
 
     if TYPE_CHECKING:
         # Wrapper-class references attached in osmosis/__init__.py so readable
@@ -301,11 +303,27 @@ class OsmObject:
         getters, _, _ = OsmObject._method_maps(self._os_obj)
         method_name = getters.get(self._normalize(name))
         if method_name is not None:
-            result = self._call_or_value(getattr(self._os_obj, method_name))
+            member = getattr(self._os_obj, method_name)
+            # A getter that still needs arguments (model.surface ->
+            # Model.getSurface(handle)) is not a value accessor: hand back the
+            # bound method so the caller can pass them, rather than calling it
+            # here and raising a confusing TypeError.
+            if callable(member) and self._requires_positional_args(
+                self._os_obj, method_name
+            ):
+                return member
+            result = self._call_or_value(member)
             return self._unwrap(result, name)
 
         if name.endswith("s"):
-            singular_result = self.__getattr__(name[:-1])
+            singular = name[:-1]
+            singular_method = getters.get(self._normalize(singular))
+            if singular_method is not None and self._requires_positional_args(
+                self._os_obj, singular_method
+            ):
+                raise AttributeError(f"'{type(self).__name__}' "
+                                     f"has no attribute '{name}'")
+            singular_result = self.__getattr__(singular)
             if singular_result is None:
                 return []
             if isinstance(singular_result, list):
@@ -435,19 +453,31 @@ class OsmObject:
         from a same-named computed method that takes arguments
         (getFlowPerExteriorSurfaceArea(floorArea, ...)). Falls back to False
         when the signature can't be introspected, preserving prior behavior.
+        Answers are cached per SDK type: attribute access consults this on
+        every hit, and signature introspection is far too slow for that.
         """
+        cache = OsmObject._arg_required_maps.setdefault(type(os_obj), {})
+        cached = cache.get(attr_name)
+        if cached is not None:
+            return cached
+
         member = getattr(os_obj, attr_name, None)
         if not callable(member):
-            return False
-        try:
-            parameters = inspect.signature(member).parameters.values()
-        except (ValueError, TypeError):
-            return False
-        return any(
-            p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
-            and p.default is p.empty
-            for p in parameters
-        )
+            required = False
+        else:
+            try:
+                parameters = inspect.signature(member).parameters.values()
+            except (ValueError, TypeError):
+                required = False
+            else:
+                required = any(
+                    p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+                    and p.default is p.empty
+                    for p in parameters
+                )
+
+        cache[attr_name] = required
+        return required
 
     @staticmethod
     def _call_or_value(member: Any) -> Any:

@@ -162,6 +162,59 @@ def _resolve_cpp_name(idd_name: str) -> str | None:
     return _idd_to_cpp_cache.get(idd_name)
 
 
+# Normalized type name -> C++ class name for every openstudio.model type, built
+# once on first need. Lets a loosely written type name reach the SDK class.
+_type_name_cache: dict[str, str] | None = None
+
+
+def _normalize_type_name(name: str) -> str:
+    """Reduce a type name to alphanumerics so spellings compare equal.
+
+    ``"OS:Surface"``, ``"Surface"`` and ``"surface"`` all normalize to
+    ``"surface"``; ``"air_loop_hvac"`` matches ``"AirLoopHVAC"``.
+    """
+    name = name.strip()
+    if name.upper().startswith("OS:"):
+        name = name[3:]
+    return "".join(ch for ch in name.lower() if ch.isalnum())
+
+
+def resolve_sdk_class(type_name: str):
+    """Return the ``openstudio.model`` class for a loose type name, or None.
+
+    Accepts C++ class names ("Surface"), IDD names ("OS:Surface"), snake_case
+    ("air_loop_hvac") and simple plurals ("Surfaces"), case-insensitively.
+    Used to reach SDK types that have no Osmosis collection of their own.
+    """
+    global _type_name_cache
+    if _type_name_cache is None:
+        _type_name_cache = {}
+        try:
+            import openstudio
+            for cname in dir(openstudio.model):
+                cls = getattr(openstudio.model, cname, None)
+                if not isinstance(cls, type) or not hasattr(cls, "iddObjectType"):
+                    continue
+                _type_name_cache.setdefault(_normalize_type_name(cname), cname)
+                try:
+                    desc = cls.iddObjectType().valueDescription()
+                except Exception:
+                    continue
+                _type_name_cache.setdefault(_normalize_type_name(desc), cname)
+        except Exception:
+            pass
+
+    normalized = _normalize_type_name(type_name)
+    cpp_name = _type_name_cache.get(normalized)
+    if cpp_name is None and normalized.endswith("s"):
+        cpp_name = _type_name_cache.get(normalized[:-1])
+    if cpp_name is None:
+        return None
+
+    import openstudio
+    return getattr(openstudio.model, cpp_name, None)
+
+
 def _concrete(os_obj):
     """Return the concrete SDK proxy and its class name.
 

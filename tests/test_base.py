@@ -180,3 +180,34 @@ def test_remove_is_callable_wrapper_method():
 
     assert raw.removed is True
     assert result == ("removed",)
+
+
+class FakeLookup:
+    """Mirrors Model, whose getSurface(handle) needs an argument."""
+
+    def getSurface(self, t_handle):
+        return f"surface {t_handle}"
+
+    def getSurfaces(self):
+        return []
+
+
+def test_arg_requiring_getter_is_returned_uncalled():
+    obj = OsmObject(FakeLookup())
+
+    assert obj.surface("h1") == "surface h1"
+
+
+def test_arg_requiring_getter_does_not_answer_the_plural_fallback():
+    class OnlySingular:
+        def getZone(self, t_handle):
+            return t_handle
+
+    obj = OsmObject(OnlySingular())
+
+    try:
+        obj.zones
+    except AttributeError as exc:
+        assert "zones" in str(exc)
+    else:
+        raise AssertionError("Expected AttributeError")

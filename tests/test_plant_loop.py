@@ -69,6 +69,65 @@ def test_model_require_by_name_raises_when_missing():
         raise AssertionError("Expected KeyError")
 
 
+def _model_with_named_surface(name):
+    """A model holding one surface, which has no Osmosis collection manager."""
+    model = osmo.Model.new()
+    space = openstudio.model.Space(model.raw)
+    vertices = openstudio.Point3dVector([
+        openstudio.Point3d(0, 0, 0),
+        openstudio.Point3d(0, 3, 0),
+        openstudio.Point3d(3, 3, 0),
+        openstudio.Point3d(3, 0, 0),
+    ])
+    surface = openstudio.model.Surface(vertices, model.raw)
+    surface.setSpace(space)
+    surface.setName(name)
+    return model, surface
+
+
+def test_model_get_by_name_finds_any_type_with_osm_object_wildcard():
+    name = "109-POOL_SURFACE_-_SlabOnGrade_-_Down"
+    model, surface = _model_with_named_surface(name)
+
+    result = model.require_by_name(osmo.OsmObject, name)
+
+    assert result.raw.handle() == surface.handle()
+    assert type(result).__name__ == "Surface"
+    assert model.get_by_name("*", name).raw.handle() == surface.handle()
+
+
+def test_model_get_by_name_accepts_sdk_type_without_a_manager():
+    name = "109-POOL_SURFACE_-_SlabOnGrade_-_Down"
+    model, surface = _model_with_named_surface(name)
+
+    for object_type in ("Surface", "OS:Surface", "surface", "surfaces"):
+        result = model.get_by_name(object_type, name)
+        assert result is not None, object_type
+        assert result.raw.handle() == surface.handle(), object_type
+
+
+def test_model_wildcard_lookup_reports_missing_name_without_a_type():
+    model, _ = _model_with_named_surface("Slab")
+
+    try:
+        model.require_by_name(osmo.OsmObject, "No Such Object")
+    except KeyError as exc:
+        assert "No Such Object" in str(exc)
+    else:
+        raise AssertionError("Expected KeyError")
+
+
+def test_model_get_by_name_still_rejects_unknown_types():
+    model = osmo.Model.new()
+
+    try:
+        model.get_by_name("NotARealType", "anything")
+    except AttributeError as exc:
+        assert "NotARealType" in str(exc)
+    else:
+        raise AssertionError("Expected AttributeError")
+
+
 def test_model_get_plant_loop_by_name_returns_none_when_missing():
     model = osmo.Model.new()
     model.plant_loop.create(name="Heating Loop")
