@@ -141,6 +141,43 @@ hw.configure_water_coil_controller(control_variable="Temperature", action="Norma
 dx = model.coil_cooling_dx_single_speed.create(name="DX", rated_cop=Convert.eer_to_cop(10.6))
 ```
 
+### Condenser heat reclaim (desuperheater)
+
+A desuperheater rejects heat into a **water heater tank**, and that tank is what goes on the
+plant loop — the coil itself never joins a loop. `setpoint_temperature=` (C) builds the
+Temperature-limited schedule the SDK constructor demands (default 60 C); pass
+`setpoint_temperature_schedule=` instead to control it hourly.
+
+```python
+tank = model.water_heater_mixed.create(
+    name="Pool Tank", setpoint_temperature_schedule=loop_setpoint_sched  # 27 C
+)
+pool_loop.add_supply(tank)
+
+desuper = model.coil_water_heating_desuperheater.create(
+    name="Pool Water Desuperheater",
+    heating_source=dx,                # DX coil whose condenser heat is reclaimed
+    heat_rejection_target=tank,       # or desuper.add_to_heat_rejection_target(tank)
+    setpoint_temperature=35.0,        # cut-in 30 C, clear of the tank's 27 C
+)
+desuper.setpoint_temperature = 34.0   # rewrites the constant schedule in place
+```
+
+Two E+ rules worth knowing, both of which fail quietly:
+
+- Reclaim runs only below the coil's **cut-in** (setpoint minus the 5 K default dead band).
+  A tank setpoint at or above that cut-in disables the coil for the whole run — osmosis
+  warns at `create()` when it can prove this from constant schedules.
+- A tank with `heater_maximum_capacity=0` is dropped from the loop's auto-generated
+  operation scheme, and E+ fatals on the empty `PlantEquipmentOperationSchemes`. For a
+  reclaim-only loop, declare the scheme yourself:
+
+```python
+scheme = model.plant_equipment_operation_heating_load.create(name="Reclaim Only")
+scheme.raw.addEquipment(tank.raw)
+pool_loop.raw.setPlantEquipmentOperationHeatingLoad(scheme.raw)
+```
+
 ### Zone HVAC equipment
 
 `.create()` requires the constructor components; `availability_schedule=` is optional
@@ -158,6 +195,20 @@ dx = model.coil_cooling_dx_single_speed.create(name="DX", rated_cop=Convert.eer_
 fc = model.zone_hvac_four_pipe_fan_coil.create(fan=fan, cooling_coil=cc, heating_coil=hc)
 fc.add_to_thermal_zone(zone)
 zone.set_sequential_cooling_fraction(fc, 0.5)
+```
+
+### Sizing runs and design days
+
+EnergyPlus refuses to autosize without both the SimulationControl sizing switches and at
+least one design day ("a zone sizing run must be done"), and plenty of models arrive with
+neither. `add_design_days()` reads the ASHRAE numbers out of the EPW's own
+`DESIGN CONDITIONS` header, so it works without the matching `.ddy` file.
+
+```python
+model.set_weather_file(epw_path)
+model.enable_sizing_calculations()             # zone / system / plant, pass False to skip one
+model.add_design_days()                        # 99.6% heating + 0.4% cooling, from the EPW
+model.add_design_days(other_epw, clear_existing=True)   # or name the EPW; replace what's there
 ```
 
 ### Schedules

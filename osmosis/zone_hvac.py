@@ -303,7 +303,45 @@ class ZoneHVACLowTempRadiantVarFlow(ZoneHVACComponent):
 
 @register_custom_wrapper("ZoneHVACTerminalUnitVariableRefrigerantFlow")
 class ZoneHVACTerminalUnitVariableRefrigerantFlow(ZoneHVACComponent):
-    """VRF indoor terminal unit (fan + DX heating/cooling coils)."""
+    """VRF indoor terminal unit (fan + DX heating/cooling coils).
+
+    ``create()`` accepts an optional ``fan=`` (any HVACComponent — typically a
+    FanSystemModel from ``model.fan_system_model.create()``) and optional
+    ``cooling_coil=`` / ``heating_coil=`` (CoilCoolingDXVariableRefrigerantFlow /
+    CoilHeatingDXVariableRefrigerantFlow). Any of the three left unset falls
+    back to OpenStudio's own default for that piece. Passing none of them uses
+    the SDK's plain single-argument constructor.
+    """
+
+    @classmethod
+    def _create_raw_for_manager(cls, raw_model, name, kwargs: dict):
+        fan = kwargs.pop("fan", None)
+        cooling_coil = kwargs.pop("cooling_coil", None)
+        heating_coil = kwargs.pop("heating_coil", None)
+
+        if fan is None and cooling_coil is None and heating_coil is None:
+            return openstudio.model.ZoneHVACTerminalUnitVariableRefrigerantFlow(
+                raw_model
+            )
+
+        cooling_coil = (
+            openstudio.model.CoilCoolingDXVariableRefrigerantFlow(raw_model)
+            if cooling_coil is None
+            else OsmObject.unwrap(cooling_coil)
+        )
+        heating_coil = (
+            openstudio.model.CoilHeatingDXVariableRefrigerantFlow(raw_model)
+            if heating_coil is None
+            else OsmObject.unwrap(heating_coil)
+        )
+        fan = (
+            openstudio.model.FanSystemModel(raw_model)
+            if fan is None
+            else OsmObject.unwrap(fan)
+        )
+        return openstudio.model.ZoneHVACTerminalUnitVariableRefrigerantFlow(
+            raw_model, cooling_coil, heating_coil, fan
+        )
 
 
 @register_custom_wrapper("ZoneHVACUnitVentilator")

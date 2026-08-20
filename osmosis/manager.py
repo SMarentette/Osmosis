@@ -112,23 +112,48 @@ class ComponentManager(Generic[T]):
         return f"<ComponentManager [{self._os_cls.__name__}]>"
 
     def _create_raw(self, name: str | None = None, kwargs: dict | None = None):
+        from .base import OsmObject
+
         custom_create = getattr(self._wrapper_cls, "_create_raw_for_manager", None)
         if custom_create is not None:
             return custom_create(self._raw_model, name, kwargs if kwargs is not None else {})
 
+        kwargs = kwargs if kwargs is not None else {}
+
         try:
             return self._os_cls(self._raw_model)
         except TypeError as original_error:
-            if not hasattr(self._raw_model, "alwaysOnDiscreteSchedule"):
-                pass
-            else:
-                try:
-                    return self._os_cls(
-                        self._raw_model,
-                        self._raw_model.alwaysOnDiscreteSchedule(),
-                    )
-                except TypeError:
-                    pass
+            tried: list[str] = []
+
+            # (Model, <object>) is the common second constructor form: a Schedule for
+            # most HVAC types, but also a Surface (SwimmingPoolIndoor), a Curve, a
+            # tank. Try whatever objects the caller named — SWIG rejects one of the
+            # wrong type anyway, and the always-on fallback below cannot stand in for
+            # a field that wants something else, or a schedule with different type
+            # limits (CoilWaterHeatingDesuperheater's Temperature setpoint, the
+            # low-temp radiant coils' control temperature).
+            for key in _model_object_kwarg_keys(kwargs):
+                raw_arg = OsmObject.unwrap(kwargs[key])
+                result = _try_construct(self._os_cls, self._raw_model, raw_arg)
+                tried.append(f"{key}=")
+                if result is not None:
+                    # Leave the kwarg in place when the object has a matching
+                    # setter, so a value meant for a different field than the
+                    # constructor's still lands where the caller asked for it.
+                    _, setters, _ = OsmObject._method_maps(result)
+                    if OsmObject._normalize(key) not in setters:
+                        kwargs.pop(key)
+                    return result
+
+            if hasattr(self._raw_model, "alwaysOnDiscreteSchedule"):
+                tried.append("availability_schedule=Always On Discrete")
+                result = _try_construct(
+                    self._os_cls,
+                    self._raw_model,
+                    self._raw_model.alwaysOnDiscreteSchedule(),
+                )
+                if result is not None:
+                    return result
 
             # Some SDK types (e.g. ElectricEquipment, Lights, People,
             # WaterUseEquipment) require a Definition object as their sole
@@ -136,19 +161,24 @@ class ComponentManager(Generic[T]):
             # 'definition' kwarg (or one ending in '_definition'), unwrap it and
             # try using it as the constructor argument.  Pop it from kwargs so the
             # create() loop won't redundantly call its setter.
-            if kwargs:
-                for key in list(kwargs.keys()):
-                    if key == "definition" or key.endswith("_definition"):
-                        defn = kwargs[key]
-                        raw_defn = defn._os_obj if hasattr(defn, "_os_obj") else defn
-                        try:
-                            result = self._os_cls(raw_defn)
-                            kwargs.pop(key)
-                            return result
-                        except TypeError:
-                            pass
+            for key in list(kwargs.keys()):
+                if key == "definition" or key.endswith("_definition"):
+                    raw_defn = OsmObject.unwrap(kwargs[key])
+                    tried.append(f"{key}=")
+                    result = _try_construct(self._os_cls, raw_defn)
+                    if result is not None:
+                        kwargs.pop(key)
+                        return result
 
-            raise original_error
+            raise TypeError(
+                f"{self._os_cls.__name__} could not be constructed from the "
+                f"arguments given (tried: {', '.join(tried) or 'Model only'}). "
+                "Pass the object the SDK constructor requires as a kwarg — usually a "
+                "schedule (e.g. setpoint_temperature_schedule=..., whose type limits "
+                "must match the field it fills), sometimes another model object such "
+                "as a surface or a definition.\n\n"
+                f"{original_error}"
+            ) from original_error
 
 
 def _is_autosize_value(value) -> bool:
@@ -163,3 +193,43 @@ def _names_match(candidate, expected: str, *, case_sensitive: bool = True) -> bo
     if case_sensitive:
         return candidate == expected
     return candidate.casefold() == expected.casefold()
+
+
+def _model_object_kwarg_keys(kwargs: dict) -> list[str]:
+    """Kwarg names holding a model object, ordered by how likely each is the arg.
+
+    Schedules come first (``schedule``, then ``*_schedule``) because that is by far
+    the most common constructor argument, then everything else in caller order.
+    Only real SDK objects qualify — a ``*_schedule=None`` kwarg, used to leave a
+    field defaulted, must never be handed to a constructor.
+    """
+    import openstudio
+
+    from .base import OsmObject
+
+    def rank(key: str) -> int:
+        if key == "schedule":
+            return 0
+        return 1 if key.endswith("_schedule") else 2
+
+    keys = [
+        key
+        for key, value in kwargs.items()
+        if isinstance(OsmObject.unwrap(value), openstudio.model.ModelObject)
+    ]
+    keys.sort(key=rank)
+    return keys
+
+
+def _try_construct(os_cls, *args):
+    """Call an SDK constructor, returning None when it rejects the arguments.
+
+    OpenStudio checks constructor arguments in C++ and throws on a bad one, which
+    SWIG surfaces as TypeError for a wrong overload but as SystemError (wrapping a
+    RuntimeError) when the object itself refuses the value — e.g. a schedule whose
+    type limits don't fit the field. Both mean "try the next candidate".
+    """
+    try:
+        return os_cls(*args)
+    except Exception:
+        return None

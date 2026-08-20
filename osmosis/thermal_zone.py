@@ -141,6 +141,42 @@ class ThermalZone(OsmObject):
         """Add a space to this zone"""
         space.thermal_zone = self
 
+    def add_equipment(
+        self,
+        equipment,
+        cooling_priority: int = 1,
+        heating_priority: int = 1,
+    ) -> "ThermalZone":
+        """Add zone HVAC equipment to this zone with explicit priority.
+
+        Priority 1 = first in the ZoneHVAC:EquipmentList — satisfied before any
+        lower-priority equipment. Attaching equipment already on this zone
+        (e.g. added via ``equipment.add_to_thermal_zone(zone)``) is safe and
+        just updates its priority in place.
+
+        Raises:
+            ValueError: When OpenStudio rejects the attachment or either
+                priority (for example, a priority beyond the zone's current
+                equipment count).
+        """
+        raw_equipment = OsmObject.unwrap(equipment)
+        if not raw_equipment.addToThermalZone(self._os_obj):
+            raise ValueError(
+                f"OpenStudio rejected adding '{raw_equipment.nameString()}' to "
+                f"zone '{self._os_obj.nameString()}'."
+            )
+        if not self._os_obj.setCoolingPriority(raw_equipment, cooling_priority):
+            raise ValueError(
+                f"OpenStudio rejected cooling priority {cooling_priority} for "
+                f"'{raw_equipment.nameString()}'."
+            )
+        if not self._os_obj.setHeatingPriority(raw_equipment, heating_priority):
+            raise ValueError(
+                f"OpenStudio rejected heating priority {heating_priority} for "
+                f"'{raw_equipment.nameString()}'."
+            )
+        return self
+
     def show(self, width="100%") -> None:
         """Render this thermal zone in a Jupyter notebook.
 

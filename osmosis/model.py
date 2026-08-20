@@ -532,6 +532,50 @@ class Model(OsmObject):
 
         return WeatherFile.set_from_epw(self, epw_path)
 
+    def add_design_days(
+        self,
+        epw_path: str | Path | None = None,
+        *,
+        heating: bool = True,
+        cooling: bool = True,
+        clear_existing: bool = False,
+    ) -> list:
+        """Create ASHRAE design days from an EPW's DESIGN CONDITIONS header.
+
+        Autosized components with no design day in the model are a fatal error in
+        EnergyPlus, and design days normally arrive with a ``.ddy`` file. This
+        reads the same ASHRAE numbers straight out of the EPW instead. Defaults
+        to the model's own weather file.
+        """
+        from .design_day import add_design_days_from_epw
+
+        return add_design_days_from_epw(
+            self,
+            epw_path,
+            heating=heating,
+            cooling=cooling,
+            clear_existing=clear_existing,
+        )
+
+    def enable_sizing_calculations(
+        self,
+        *,
+        zone: bool = True,
+        system: bool = True,
+        plant: bool = True,
+    ) -> "Model":
+        """Turn the SimulationControl sizing runs on (or off). Returns self.
+
+        Plenty of models carry these switched off, and EnergyPlus then refuses to
+        autosize at all: "a zone sizing run must be done". The run also needs at
+        least one design day — see :meth:`add_design_days`.
+        """
+        control = self._os_obj.getSimulationControl()
+        control.setDoZoneSizingCalculation(zone)
+        control.setDoSystemSizingCalculation(system)
+        control.setDoPlantSizingCalculation(plant)
+        return self
+
     @property
     def air_loop(self):
         """Alias for air_loop_hvac for convenience."""

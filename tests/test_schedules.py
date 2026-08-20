@@ -1,3 +1,4 @@
+import pytest
 import osmosis as osmo
 from osmosis.base import OsmObject
 
@@ -141,3 +142,19 @@ def test_model_schedule_collections_are_gallery_aware():
     assert len(model.schedule_constants) == 1
     assert hasattr(model.schedule_rulesets, "show")
     assert hasattr(model.schedule_constants, "show")
+
+
+def test_create_daily_schedule_accepts_a_whole_number_float():
+    # Hours often arrive as 24.0 from a config value or an expression.
+    model = osmo.Model.new()
+
+    schedule = model.create_daily_schedule(name="Pump Schedule", hours=24.0)
+
+    assert schedule.name == "Pump Schedule"
+
+
+def test_create_daily_schedule_still_rejects_part_hours():
+    model = osmo.Model.new()
+
+    with pytest.raises(TypeError, match="part-hour"):
+        model.create_daily_schedule(name="Half Hour", hours=22.5)

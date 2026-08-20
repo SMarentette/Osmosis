@@ -25,6 +25,9 @@ def create_daily_schedule(
         The created Osmosis ``ScheduleRuleset`` wrapper.
     """
     _validate_hours(hours)
+    # Normalize 24.0 to 24: the hour boundaries end up in openstudio.Time, which
+    # takes ints only.
+    hours = int(hours)
 
     limits = model.schedule_type_limits.create(name=f"{name} Type Limits")
     limits.lower_limit_value = 0.0
@@ -122,8 +125,15 @@ def create_constant_schedule(
 
 
 def _validate_hours(hours: int) -> None:
-    if isinstance(hours, bool) or not isinstance(hours, int):
+    # A float carrying a whole number — 24.0, or anything that fell out of an
+    # arithmetic expression — is a whole number. Reject 22.5, not 24.0.
+    if isinstance(hours, bool) or not isinstance(hours, (int, float)):
         raise TypeError(f"hours must be a whole number; got {hours!r}.")
+    if isinstance(hours, float) and not hours.is_integer():
+        raise TypeError(
+            f"hours must be a whole number of hours; got {hours!r}. Build the "
+            "schedule day directly if you need part-hour windows."
+        )
     if hours < 0:
         raise ValueError(f"hours must be zero or greater; got {hours}.")
 

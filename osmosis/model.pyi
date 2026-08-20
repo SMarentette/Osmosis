@@ -21,6 +21,7 @@ from .building_story import BuildingStory
 from .coil_cooling_dx_single_speed import CoilCoolingDXSingleSpeed
 from .coil_heating_dx_single_speed import CoilHeatingDXSingleSpeed
 from .coil_heating_electric import CoilHeatingElectric
+from .coil_water_heating_desuperheater import CoilWaterHeatingDesuperheater
 from .construction import Construction
 from .construction_set import DefaultConstructionSet
 from .controller_outdoor_air import ControllerOutdoorAir
@@ -395,7 +396,7 @@ class Model:
     @property
     def coil_water_heating_air_to_water_heat_pump_wrapped(self) -> ComponentManager[OsmObject]: ...
     @property
-    def coil_water_heating_desuperheater(self) -> ComponentManager[OsmObject]: ...
+    def coil_water_heating_desuperheater(self) -> ComponentManager[CoilWaterHeatingDesuperheater]: ...
     @property
     def color_rgb(self) -> ComponentManager[OsmObject]: ...
     @property

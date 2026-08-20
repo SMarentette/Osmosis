@@ -45,7 +45,7 @@ class PlantLoop(OsmObject):
             if not self._os_obj.addSupplyBranchForComponent(raw):
                 raise ValueError(
                     f"OpenStudio rejected adding {_component_label(raw)} "
-                    "to the plant loop supply side."
+                    f"to the plant loop supply side.{_attach_hint(raw)}"
                 )
         return self
 
@@ -56,7 +56,7 @@ class PlantLoop(OsmObject):
             if not self._os_obj.addDemandBranchForComponent(raw):
                 raise ValueError(
                     f"OpenStudio rejected adding {_component_label(raw)} "
-                    "to the plant loop demand side."
+                    f"to the plant loop demand side.{_attach_hint(raw)}"
                 )
         return self
 
@@ -167,3 +167,23 @@ def _component_label(raw) -> str:
     name = raw.nameString().strip()
     idd = _idd_type(raw)
     return f"{idd} '{name}'" if name else idd
+
+
+# Types that read like plant equipment but connect through another object, with
+# the route to take instead. Keyed by IDD object name.
+_ATTACH_HINTS = {
+    "OS:Coil:WaterHeating:Desuperheater": (
+        " A desuperheater is not a plant component: it rejects heat into a water"
+        " heater (create it with heat_rejection_target=<tank>, or call"
+        " coil.add_to_heat_rejection_target(tank)), and the tank is what goes on"
+        " the loop."
+    ),
+    "OS:Coil:Heating:Desuperheater": (
+        " A desuperheater is an air-side coil: put it on an air loop supply side"
+        " and point it at its heating source, not on a plant loop."
+    ),
+}
+
+
+def _attach_hint(raw) -> str:
+    return _ATTACH_HINTS.get(_idd_type(raw), "")

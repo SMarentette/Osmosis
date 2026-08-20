@@ -42,6 +42,7 @@ from .air_terminal import AirTerminalSingleDuctVAVReheat
 from .plant_loop import PlantLoop
 from .setpoint_manager import SetpointManagerOutdoorAirReset, SetpointManagerScheduled
 from .setpoint_manager_single_zone_reheat import SetpointManagerSingleZoneReheat
+from .vrf import AirConditionerVariableRefrigerantFlow
 from .zone_hvac import (
     ZoneHVACBaseboardConvectiveElectric,
     ZoneHVACBaseboardConvectiveWater,
@@ -71,6 +72,7 @@ from .curve_biquadratic import CurveBiquadratic
 from .coil_cooling_dx_single_speed import CoilCoolingDXSingleSpeed
 from .coil_heating_dx_single_speed import CoilHeatingDXSingleSpeed
 from .coil_heating_electric import CoilHeatingElectric
+from .coil_water_heating_desuperheater import CoilWaterHeatingDesuperheater
 from .building import Building
 from .water_coil import CoilCoolingWater, CoilHeatingWater
 from .water_use_connections import WaterUseConnections
@@ -156,6 +158,7 @@ __all__ = [
     "ZoneHVACLowTemperatureRadiantElectric",
     "ZoneHVACPackagedTerminalAirConditioner",
     "ZoneHVACPackagedTerminalHeatPump",
+    "AirConditionerVariableRefrigerantFlow",
     "ZoneHVACTerminalUnitVariableRefrigerantFlow",
     "ZoneHVACUnitHeater",
     "ZoneHVACUnitVentilator",
@@ -165,6 +168,7 @@ __all__ = [
     "CoilCoolingDXSingleSpeed",
     "CoilHeatingDXSingleSpeed",
     "CoilHeatingElectric",
+    "CoilWaterHeatingDesuperheater",
     "Building",
     "CoilCoolingWater",
     "CoilHeatingWater",
