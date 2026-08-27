@@ -87,3 +87,20 @@ def test_space_type():
 
     space_type = space.space_type
     assert space_type is None or hasattr(space_type, '_os_obj')
+
+
+def test_space_story_roundtrip():
+    """space.story returns a BuildingStory and round-trips through set/reset."""
+    base = os.path.dirname(__file__)
+    path = os.path.join(base, "data", "Model.osm")
+    model = osmo.Model.load(path)
+    space = model.spaces[0]
+
+    story = space.story
+    assert isinstance(story, osmo.BuildingStory)
+
+    space.reset_story()
+    assert space.story is None
+
+    space.story = story
+    assert space.story.name == story.name

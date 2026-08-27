@@ -286,6 +286,19 @@ class Space(OsmObject):
         """Clear the assigned thermal zone."""
         self._os_obj.resetThermalZone()
 
+    @property
+    def story(self):
+        """The BuildingStory this space belongs to, or None when unassigned."""
+        return wrap(OsmObject._optional_value(self._os_obj.buildingStory()))
+
+    @story.setter
+    def story(self, story) -> None:
+        self._os_obj.setBuildingStory(OsmObject.unwrap(story))
+
+    def reset_story(self) -> None:
+        """Clear the assigned building story."""
+        self._os_obj.resetBuildingStory()
+
     def polygon_2d(self) -> list[tuple[float, float]]:
         """Get the 2D polygon representation of the space."""
         raw_polygon = self._os_obj.floorPrint()
