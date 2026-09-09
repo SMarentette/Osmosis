@@ -211,3 +211,62 @@ def test_arg_requiring_getter_does_not_answer_the_plural_fallback():
         assert "zones" in str(exc)
     else:
         raise AssertionError("Expected AttributeError")
+
+
+class FakeRejectingSetter:
+    """An SDK object whose setters report failure by returning False."""
+
+    def __init__(self):
+        self.applied = {}
+
+    def nameString(self):
+        return "Rejector"
+
+    def setGoodField(self, value):
+        self.applied["good"] = value
+        return True
+
+    def setVoidField(self, value):
+        self.applied["void"] = value  # returns None, like a void SDK setter
+
+    def setBadField(self, value):
+        return False
+
+    def setChoiceField(self, value):
+        return False
+
+    def choiceFieldValues(self):
+        return ["Constant", "Scheduled"]
+
+
+def test_setter_returning_false_raises_instead_of_silently_no_opping():
+    obj = OsmObject(FakeRejectingSetter())
+
+    try:
+        obj.bad_field = 1.0
+    except ValueError as exc:
+        assert "bad_field" in str(exc)
+        assert "unchanged" in str(exc)
+    else:
+        raise AssertionError("Expected ValueError for a rejected setter")
+
+
+def test_rejected_choice_setter_lists_the_valid_choices():
+    obj = OsmObject(FakeRejectingSetter())
+
+    try:
+        obj.choice_field = "NotAThing"
+    except ValueError as exc:
+        assert "Constant, Scheduled" in str(exc)
+    else:
+        raise AssertionError("Expected ValueError for a rejected choice")
+
+
+def test_successful_and_void_setters_still_apply():
+    raw = FakeRejectingSetter()
+    obj = OsmObject(raw)
+
+    obj.good_field = 2.0
+    obj.void_field = 3.0
+
+    assert raw.applied == {"good": 2.0, "void": 3.0}

@@ -521,3 +521,28 @@ def test_loop_diagram_minimize_demand_collapses_zones():
     assert "2 Zones" in svg
     assert "Zone 1" not in svg
     assert "Zone 2" not in svg
+
+
+def test_remove_branch_for_zone_supports_swapping_a_terminal():
+    model = osmo.Model.new()
+    air_loop = model.air_loop.create(name="DOAS")
+    zone = model.thermal_zone.create(name="Zone 1")
+    constant_volume = model.air_terminal_single_duct_constant_volume_no_reheat.create(
+        name="CV Terminal"
+    )
+    air_loop.add_branch_with_terminal(zone, constant_volume, priority=1)
+
+    air_loop.remove_branch_for_zone(zone)
+    vav = model.air_terminal_single_duct_vav_no_reheat.create(name="VAV Terminal")
+    air_loop.add_branch_with_terminal(zone, vav, priority=1)
+
+    assert [equipment.name for equipment in zone.equipment] == ["VAV Terminal"]
+
+
+def test_remove_branch_for_zone_raises_when_the_zone_is_not_on_the_loop():
+    model = osmo.Model.new()
+    air_loop = model.air_loop.create(name="DOAS")
+    zone = model.thermal_zone.create(name="Unserved")
+
+    with pytest.raises(ValueError, match="no demand branch"):
+        air_loop.remove_branch_for_zone(zone)

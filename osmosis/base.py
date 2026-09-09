@@ -341,6 +341,11 @@ class OsmObject:
         normalizing both the attribute name and the object's real setter names
         (see __getattr__ for why prediction is avoided). The string "autosize"
         routes to an autosizeX() method when one exists.
+
+        Most OpenStudio setters return a bool rather than raising, so a
+        rejected value (out-of-range choice, incompatible ScheduleTypeLimits,
+        wrong object type) would otherwise leave the field silently unchanged.
+        A ``False`` return is raised as a ValueError instead.
         """
         if name.startswith("_"):
             object.__setattr__(self, name, value)
@@ -367,10 +372,52 @@ class OsmObject:
 
         setter_name = setters.get(target)
         if setter_name is not None:
-            getattr(self._os_obj, setter_name)(value)
+            result = getattr(self._os_obj, setter_name)(value)
+            # Setters that return void give None; only an explicit False is a
+            # rejection. Anything else (bool True, an object) is a success.
+            if result is False:
+                raise ValueError(self._setter_rejected_message(name, setter_name, value))
             return
 
         raise AttributeError(f"Cannot set '{name}' on '{type(self).__name__}'")
+
+    def _setter_rejected_message(self, name: str, setter_name: str, value: Any) -> str:
+        """Explain a setter that returned False, with the likeliest cause."""
+        try:
+            owner = f"'{self._os_obj.nameString()}'"
+        except Exception:
+            owner = f"a {type(self).__name__}"
+
+        # value has already been unwrapped to the raw SDK object; a bare SWIG
+        # repr is unreadable, so show "<IddType 'name'>" for model objects.
+        shown = repr(value)
+        if hasattr(value, "iddObjectType"):
+            try:
+                shown = f"<{value.iddObjectType().valueName()} '{value.nameString()}'>"
+            except Exception:
+                shown = f"<{type(value).__name__}>"
+
+        hint = ""
+        to_schedule = getattr(value, "to_Schedule", None)
+        if to_schedule is not None:
+            hint = (
+                " The most common cause for a schedule field is incompatible "
+                "ScheduleTypeLimits — check the schedule's unit_type, "
+                "lower_limit_value and upper_limit_value against what this "
+                "field expects."
+            )
+        elif isinstance(value, str):
+            choices = getattr(self._os_obj, f"{setter_name[3].lower()}{setter_name[4:]}Values", None)
+            if callable(choices):
+                try:
+                    hint = f" Valid choices: {', '.join(choices())}."
+                except Exception:
+                    hint = ""
+
+        return (
+            f"OpenStudio rejected {name}={shown} on {type(self).__name__} "
+            f"{owner} (via {setter_name}); the field is unchanged.{hint}"
+        )
 
     @staticmethod
     def _unwrap(result: Any, attr_name: str | None = None) -> Any:

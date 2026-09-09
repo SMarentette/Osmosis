@@ -241,8 +241,23 @@ class AirLoopHVAC(OsmObject):
         return self
 
     def remove_branch_for_zone(self, zone) -> "AirLoopHVAC":
-        """Remove the demand branch serving *zone* from this air loop."""
-        self._os_obj.removeBranchForZone(OsmObject.unwrap(zone))
+        """Remove the demand branch serving *zone* from this air loop.
+
+        Pair with :meth:`add_branch_with_terminal` to swap a zone's terminal —
+        for example replacing a constant-volume terminal with a VAV one so the
+        loop airflow can follow a schedule. Returns self for chaining.
+
+        Raises:
+            ValueError: when this loop has no demand branch serving *zone*,
+                which otherwise fails silently and leaves the old terminal in
+                place.
+        """
+        if not self._os_obj.removeBranchForZone(OsmObject.unwrap(zone)):
+            zone_name = getattr(zone, "name", zone)
+            raise ValueError(
+                f"Air loop '{self.name}' has no demand branch serving zone "
+                f"'{zone_name}', so nothing was removed."
+            )
         return self
 
     def add_availability_manager(self, *managers) -> "AirLoopHVAC":
