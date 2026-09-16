@@ -20,6 +20,8 @@ import html
 import uuid
 from dataclasses import dataclass
 
+from .mermaid import _type_label
+
 
 def _esc(text: str) -> str:
     return html.escape(str(text), quote=True)
@@ -75,22 +77,46 @@ def _render_item_html(obj, diagram_id: str, width) -> str:
     return f'<div class="osm-gal-empty">No diagram available for {_esc(cls)}.</div>'
 
 
+def _thermal_zone_equipment_group(raw_zone) -> str:
+    """A zone's equipment signature: every air terminal and ZoneHVAC component
+    it carries, deduplicated by type and joined (e.g. "Four Pipe Fan Coil +
+    VAV Reheat"). Doubles as the list row's badge and its sort/group key in
+    the gallery, so zones sharing a system read together. A zone with no
+    equipment reads as "No Equipment" rather than an empty label, so it still
+    sorts into its own group instead of silently blending into another.
+    """
+    try:
+        equipment = list(raw_zone.equipment())
+    except (AttributeError, Exception):
+        return "No Equipment"
+    labels = sorted({_type_label(e) for e in equipment})
+    return " + ".join(labels) if labels else "No Equipment"
+
+
 def _item_label(obj) -> tuple[str, str]:
-    """Return ``(name, type_label)`` for the list row of a wrapped object."""
+    """Return ``(name, type_label)`` for the list row of a wrapped object.
+
+    ``type_label`` is also the gallery's sort/group key (see
+    ``DiagramGallery``) — for a thermal zone that is its equipment signature
+    rather than the constant "Thermal Zone", so grouping the list by type
+    actually clusters zones by what serves them.
+    """
     raw = getattr(obj, "_os_obj", obj)
     try:
         name = raw.nameString().strip()
     except (AttributeError, Exception):
         name = ""
     cls = type(obj).__name__
-    type_label = {
-        "ThermalZone": "Thermal Zone",
-        "PlantLoop": "Plant Loop",
-        "AirLoopHVAC": "Air Loop",
-        "AirLoopHVACDedicatedOutdoorAirSystem": "DOAS",
-        "ScheduleRuleset": "Schedule",
-        "ScheduleConstant": "Schedule",
-    }.get(cls, cls)
+    if cls == "ThermalZone":
+        type_label = _thermal_zone_equipment_group(raw)
+    else:
+        type_label = {
+            "PlantLoop": "Plant Loop",
+            "AirLoopHVAC": "Air Loop",
+            "AirLoopHVACDedicatedOutdoorAirSystem": "DOAS",
+            "ScheduleRuleset": "Schedule",
+            "ScheduleConstant": "Schedule",
+        }.get(cls, cls)
     return name or type_label, type_label
 
 
@@ -119,6 +145,11 @@ _CSS = """
 #{gid} .osm-gal-count {{ font-weight: 400; font-size: 12px; color: #5b6470; }}
 #{gid} .osm-gal-search {{ border: 1px solid #aeb7c2; border-radius: 5px;
   padding: 5px 8px; font: inherit; width: 100%; }}
+#{gid} .osm-gal-sortrow {{ display: flex; align-items: center; gap: 6px;
+  font-size: 12px; color: #5b6470; }}
+#{gid} .osm-gal-sortrow select {{ flex: 1 1 auto; border: 1px solid #aeb7c2;
+  border-radius: 5px; padding: 3px 6px; font: inherit; color: #1f2933;
+  background: #fff; }}
 #{gid} .osm-gal-btns {{ display: flex; gap: 6px; }}
 #{gid} .osm-gal-btns button {{ cursor: pointer; border: 1px solid #aeb7c2;
   border-radius: 5px; padding: 4px 8px; background: #f4f6f9; color: #1f2933;
@@ -133,8 +164,13 @@ _CSS = """
 #{gid} .osm-gal-row input {{ flex: none; cursor: pointer; }}
 #{gid} .osm-gal-row .nm {{ overflow: hidden; text-overflow: ellipsis;
   white-space: nowrap; flex: 1 1 auto; }}
-#{gid} .osm-gal-row .tp {{ flex: none; font-size: 10px; color: #94a3b8;
+#{gid} .osm-gal-row .tp {{ flex: none; max-width: 42%; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; font-size: 10px; color: #94a3b8;
   text-transform: uppercase; letter-spacing: .4px; }}
+#{gid} .osm-gal-group-header {{ padding: 7px 7px 3px; font-size: 10px;
+  font-weight: 700; color: #475569; text-transform: uppercase;
+  letter-spacing: .4px; border-top: 1px solid #eef1f5; margin-top: 3px; }}
+#{gid} .osm-gal-group-header:first-child {{ border-top: none; margin-top: 0; }}
 #{gid} .osm-gal-main {{ flex: 1 1 auto; min-width: 0; display: flex;
   flex-direction: column; gap: 10px; max-height: 760px; overflow: auto; }}
 #{gid} .osm-gal-item {{ display: none; }}
@@ -148,9 +184,15 @@ _JS = r"""
 (function() {{
   var root = document.getElementById("{gid}");
   if (!root) return;
+  var listEl = root.querySelector('.osm-gal-list');
   var rows = Array.prototype.slice.call(root.querySelectorAll('.osm-gal-row'));
+  var originalOrder = rows.slice();   // DOM order at render time ("Default order")
   var hint = root.querySelector('.osm-gal-hint');
-  var lastIndex = -1;
+  var search = root.querySelector('.osm-gal-search');
+  var sortSel = root.querySelector('.osm-gal-sort');
+  var GROUP_CLASS = 'osm-gal-group-header';
+  var lastRow = null;   // shift-click anchor, a row element (not an index —
+                         // grouping can reorder the list under it)
 
   function itemFor(did) {{
     return root.querySelector('.osm-gal-item[data-diagram-id="' + (window.CSS && CSS.escape ? CSS.escape(did) : did) + '"]');
@@ -168,22 +210,32 @@ _JS = r"""
   }}
   function syncAll() {{ rows.forEach(syncOne); syncHint(); }}
 
-  rows.forEach(function(row, idx) {{
+  // Live DOM order of the rows, so shift-click selects a visual range even
+  // after the list has been re-grouped or filtered.
+  function visibleRows() {{
+    return Array.prototype.slice.call(listEl.querySelectorAll('.osm-gal-row'));
+  }}
+
+  rows.forEach(function(row) {{
     var cb = row.querySelector('input');
-    // Click anywhere on the row toggles; shift-click selects a range.
+    // Click anywhere on the row toggles; shift-click selects a visual range.
     row.addEventListener('click', function(e) {{
       if (e.target !== cb) {{ cb.checked = !cb.checked; }}
-      if (e.shiftKey && lastIndex >= 0) {{
-        var a = Math.min(lastIndex, idx), b = Math.max(lastIndex, idx);
-        for (var i = a; i <= b; i++) {{
-          rows[i].querySelector('input').checked = cb.checked;
+      if (e.shiftKey && lastRow) {{
+        var order = visibleRows();
+        var a = order.indexOf(lastRow), b = order.indexOf(row);
+        if (a >= 0 && b >= 0) {{
+          var lo = Math.min(a, b), hi = Math.max(a, b);
+          for (var i = lo; i <= hi; i++) {{
+            order[i].querySelector('input').checked = cb.checked;
+          }}
         }}
       }}
-      lastIndex = idx;
+      lastRow = row;
       syncAll();
     }});
     cb.addEventListener('click', function(e) {{ e.stopPropagation(); }});
-    cb.addEventListener('change', function() {{ lastIndex = idx; syncAll(); }});
+    cb.addEventListener('change', function() {{ lastRow = row; syncAll(); }});
   }});
 
   root.querySelector('[data-gal="all"]').onclick = function() {{
@@ -195,16 +247,66 @@ _JS = r"""
     syncAll();
   }};
 
-  var search = root.querySelector('.osm-gal-search');
-  search.addEventListener('input', function() {{
+  function clearGroupHeaders() {{
+    Array.prototype.slice.call(listEl.querySelectorAll('.' + GROUP_CLASS))
+      .forEach(function(h) {{ h.remove(); }});
+  }}
+
+  // "Group by Type" re-sorts the list by (type, name) and inserts a header
+  // above each run of matching types; "Default order" restores render order.
+  function applySort() {{
+    clearGroupHeaders();
+    if (sortSel && sortSel.value === 'type') {{
+      var sorted = rows.slice().sort(function(a, b) {{
+        var ta = (a.getAttribute('data-type') || '').toLowerCase();
+        var tb = (b.getAttribute('data-type') || '').toLowerCase();
+        if (ta !== tb) return ta < tb ? -1 : 1;
+        var na = (a.getAttribute('data-name') || '').toLowerCase();
+        var nb = (b.getAttribute('data-name') || '').toLowerCase();
+        return na < nb ? -1 : (na > nb ? 1 : 0);
+      }});
+      var lastType = null;
+      sorted.forEach(function(row) {{
+        var t = row.getAttribute('data-type') || '';
+        if (t !== lastType) {{
+          var header = document.createElement('div');
+          header.className = GROUP_CLASS;
+          header.textContent = t || '(none)';
+          listEl.appendChild(header);
+          lastType = t;
+        }}
+        listEl.appendChild(row);   // appendChild on an existing node moves it
+      }});
+    }} else {{
+      originalOrder.forEach(function(row) {{ listEl.appendChild(row); }});
+    }}
+    applySearch();
+  }}
+
+  // Filters by name or equipment type; hides a group header once every row
+  // under it is hidden, so an empty group doesn't linger in the list.
+  function applySearch() {{
     var q = search.value.trim().toLowerCase();
     rows.forEach(function(r) {{
       var nm = (r.getAttribute('data-name') || '').toLowerCase();
-      r.style.display = (!q || nm.indexOf(q) >= 0) ? '' : 'none';
+      var tp = (r.getAttribute('data-type') || '').toLowerCase();
+      r.style.display = (!q || nm.indexOf(q) >= 0 || tp.indexOf(q) >= 0) ? '' : 'none';
     }});
-  }});
+    Array.prototype.slice.call(listEl.querySelectorAll('.' + GROUP_CLASS)).forEach(function(h) {{
+      var sib = h.nextElementSibling, any = false;
+      while (sib && !sib.classList.contains(GROUP_CLASS)) {{
+        if (sib.classList.contains('osm-gal-row') && sib.style.display !== 'none') {{ any = true; break; }}
+        sib = sib.nextElementSibling;
+      }}
+      h.style.display = any ? '' : 'none';
+    }});
+  }}
+
+  if (sortSel) sortSel.addEventListener('change', applySort);
+  search.addEventListener('input', applySearch);
 
   syncAll();
+  applySort();
 }})();
 """
 
@@ -238,10 +340,10 @@ class DiagramGallery:
             active = " active" if i == 0 else ""
             rows.append(
                 f'<label class="osm-gal-row{active}" data-diagram-id="{_esc(it.diagram_id)}" '
-                f'data-name="{_esc(it.name)}">'
+                f'data-name="{_esc(it.name)}" data-type="{_esc(it.type_label)}">'
                 f'<input type="checkbox"{checked}>'
                 f'<span class="nm" title="{_esc(it.name)}">{_esc(it.name)}</span>'
-                f'<span class="tp">{_esc(it.type_label)}</span></label>'
+                f'<span class="tp" title="{_esc(it.type_label)}">{_esc(it.type_label)}</span></label>'
             )
             sel = " selected" if i == 0 else ""
             panels.append(
@@ -249,13 +351,28 @@ class DiagramGallery:
                 f'{it.html}</div>'
             )
 
+        # Only worth offering when there's something to actually group — a
+        # single-type collection (e.g. every item is a "Plant Loop") would
+        # just show one header spanning the whole list.
+        n_types = len({it.type_label for it in self.items})
+        sort_row = (
+            '<div class="osm-gal-sortrow">Sort by '
+            '<select class="osm-gal-sort">'
+            '<option value="default">Default order</option>'
+            '<option value="type">Equipment Type</option>'
+            "</select></div>"
+            if n_types > 1
+            else ""
+        )
+
         return f"""
 <div id="{gid}" class="osm-gallery">
   <style>{css}</style>
   <div class="osm-gal-side">
     <div class="osm-gal-head">{_esc(self.title)}
       <span class="osm-gal-count">({len(self.items)})</span></div>
-    <input class="osm-gal-search" type="search" placeholder="Search…">
+    <input class="osm-gal-search" type="search" placeholder="Search name or type…">
+    {sort_row}
     <div class="osm-gal-btns">
       <button data-gal="all">Select All</button>
       <button data-gal="none">Unselect All</button>

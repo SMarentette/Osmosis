@@ -19,7 +19,7 @@ import json
 import re
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .mermaid import (
@@ -381,6 +381,11 @@ class CompInfo:
     field_ids: list[str] = field(default_factory=list)
     field_units: list[str] = field(default_factory=list)
     children: list["CompInfo"] = field(default_factory=list)  # unitary parts
+    # For a setpoint manager: the name of the node it controls. Set only where
+    # the extractor knows it (the DOAS walks its outdoor-air chain node by
+    # node), and used by the renderer to pin the manager under that node
+    # instead of parking it in the shared manager row.
+    control_target: str = ""
 
     @classmethod
     def from_raw(cls, raw, *, category: str | None = None) -> "CompInfo":
@@ -728,15 +733,33 @@ def extract_doas(raw) -> LoopModel:
     if comps and _is_node(comps[0]):
         comps = comps[1:]
 
+    # Setpoint managers, tied to the node each one controls. A DOAS carries one
+    # per controlled component (the forward translator does not add the
+    # SetpointManager:MixedAir objects it would add on an ordinary air loop), so
+    # they are pinned under their own node rather than listed in a row.
+    title = raw.nameString().strip() or "DOAS"
     managers: list[CompInfo] = []
     for comp in comps:
         if not _is_node(comp):
             continue
+        node_name = comp.nameString().strip()
         try:
-            for spm in _cast(comp, "Node").setpointManagers():
-                managers.append(CompInfo.from_raw(spm, category="manager"))
+            node_spms = list(_cast(comp, "Node").setpointManagers())
         except (AttributeError, Exception):
-            pass
+            continue
+        for spm in node_spms:
+            mgr = CompInfo.from_raw(spm, category="manager")
+            mgr.control_target = node_name
+            # The loop name is already the diagram title and the chip's type
+            # line already says it is a setpoint manager; repeating either just
+            # pushes the informative half of the name out of the box.
+            if title and mgr.name.startswith(title):
+                mgr.name = mgr.name[len(title):].strip(" -:") or mgr.name
+            for suffix in (" Setpoint Manager", " SPM"):
+                if mgr.name.endswith(suffix):
+                    mgr.name = mgr.name[: -len(suffix)].strip() or mgr.name
+                    break
+            managers.append(mgr)
 
     # The node touching the OA system port becomes the supply outlet chip.
     if comps and _is_node(comps[-1]):
@@ -758,10 +781,21 @@ def extract_doas(raw) -> LoopModel:
     else:
         intake_raw, treatment_raw = [], comps
 
+    def _shorten(info: CompInfo) -> CompInfo:
+        """Drop the header's own name from a component label.
+
+        Every component on a DOAS is normally named "<header> <role>", so the
+        boxes would otherwise all show the same truncated prefix ("MUA-01/MUA-02
+        OA He...") instead of the role that tells them apart.
+        """
+        if title and info.name.startswith(title):
+            info.name = info.name[len(title):].strip(" -:") or info.name
+        return info
+
     oa_components = [
-        CompInfo.from_raw(comp) for comp in intake_raw
+        _shorten(CompInfo.from_raw(comp)) for comp in intake_raw
     ]
-    supply = [CompInfo.from_raw(comp) for comp in treatment_raw]
+    supply = [_shorten(CompInfo.from_raw(comp)) for comp in treatment_raw]
 
     # An outdoor-air mixing point heads the supply row (like the air loop's OA
     # System box): the intake drops into it from outside and the relief loop's
@@ -784,7 +818,7 @@ def extract_doas(raw) -> LoopModel:
         for rc in oa_raw.reliefComponents():
             if _is_oa_system(rc):
                 continue
-            relief_components.append(CompInfo.from_raw(rc))
+            relief_components.append(_shorten(CompInfo.from_raw(rc)))
     except (AttributeError, Exception):
         pass
 
@@ -801,7 +835,7 @@ def extract_doas(raw) -> LoopModel:
         controller = None
 
     return LoopModel(
-        title=raw.nameString().strip() or "DOAS",
+        title=title,
         supply=supply,
         demand_branches=branches,
         oa_components=oa_components,
@@ -1125,6 +1159,20 @@ BRANCH_ROW_H = COMP_H + 22  # vertical pitch of stacked parallel branches
 # auto-ellipsize, so text budgets are derived from these estimates.
 _TYPE_CHAR_W = 6.0   # 10.5px semi-bold
 _NAME_CHAR_W = 5.2   # 9.5px regular
+
+
+def _manager_chip_label(mgr: CompInfo) -> str:
+    """Chip label for a manager pinned under the node it controls.
+
+    Drops the "Setpoint Manager" prefix: the lane, the accent colour and the
+    dashed drop to the node already say what it is, and the remaining words
+    (e.g. "Outdoor Air Reset") are the part a reader needs.
+    """
+    label = mgr.type_label
+    for prefix in ("Setpoint Manager ", "SetpointManager "):
+        if label.startswith(prefix):
+            return label[len(prefix):] or label
+    return label
 
 
 def _chip_w(label: str) -> float:
@@ -1631,7 +1679,22 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
         oa_block = OA_H + 20
     else:
         oa_block = 0
-    mgr_block = 78 if model.managers else 0
+    # Managers that name the node they control (a DOAS header) are pinned in a
+    # lane directly under the supply row; everything else keeps the shared row.
+    pinned_mgrs = [m for m in model.managers if m.control_target]
+    floating_mgrs = [m for m in model.managers if not m.control_target]
+    MGR_H = 44.0
+    mgr_stack = 1
+    for target in {m.control_target for m in pinned_mgrs}:
+        mgr_stack = max(
+            mgr_stack, sum(1 for m in pinned_mgrs if m.control_target == target)
+        )
+    if pinned_mgrs:
+        mgr_block = mgr_stack * MGR_H + (mgr_stack - 1) * 8 + 26
+    elif floating_mgrs:
+        mgr_block = COMP_H + 18
+    else:
+        mgr_block = 0
 
     # Supply band grows to fit stacked parallel branches (plant loops).
     n_sup_branches = len(model.supply_branches)
@@ -1674,18 +1737,19 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
             f'<rect x="{hole_x:.1f}" y="{hole_y:.1f}" width="{hole_w:.1f}" '
             f'height="{hole_h:.1f}" rx="10" class="band-hole"/>'
         )
-        # supply/demand divider
-        mid = hole_y + hole_h / 2
+        # supply/demand divider — below the manager lane, so the band labels
+        # and the sizing pill never run under a manager chip.
+        mid = hole_y + mgr_block + (hole_h - mgr_block) / 2
         svg.add(
             f'<line x1="{hole_x + 8:.1f}" y1="{mid:.1f}" x2="{hole_x + hole_w - 8:.1f}" '
             f'y2="{mid:.1f}" class="divider"/>'
         )
         svg.add(
-            f'<text x="{hole_x + 14:.1f}" y="{mid - 7:.1f}" class="band-label">'
+            f'<text x="{hole_x + 14:.1f}" y="{mid - 11:.1f}" class="band-label">'
             f"Supply Equipment</text>"
         )
         svg.add(
-            f'<text x="{hole_x + 14:.1f}" y="{mid + 16:.1f}" class="band-label">'
+            f'<text x="{hole_x + 14:.1f}" y="{mid + 21:.1f}" class="band-label">'
             f"{_esc(model.demand_label)}</text>"
         )
         # Clicking the divider opens the loop's sizing parameters. A pill in the
@@ -1717,9 +1781,22 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
             )
             svg.add("</g>")
 
+    # --- closing verticals + rounded corners ---
+    # Drawn before the equipment so a chip sitting near a corner is painted
+    # over the pipe rather than sliced by it.
+    svg.pipe(left_x, top_y + CORNER_R, left_x, bottom_y - CORNER_R)
+    svg.pipe(right_x, top_y + CORNER_R, right_x, bottom_y - CORNER_R)
+    svg.corner(left_x, top_y, CORNER_R, "tl")
+    svg.corner(right_x, top_y, CORNER_R, "tr")
+    svg.corner(left_x, bottom_y, CORNER_R, "bl")
+    svg.corner(right_x, bottom_y, CORNER_R, "br")
+
     # --- supply piping + components ---
     oa_cx = None  # x-center of the OA mixing box, shared with the relief loop
     so_cx = right_x - CORNER_R
+    # Node label -> x center, so a setpoint manager can be drawn under the node
+    # it actually controls.
+    node_centers: dict[str, float] = {}
     if supply_branched:
         so_cx = _render_supply_branched(
             svg, model, left_x, right_x, inner_left, inner_right, top_y
@@ -1737,6 +1814,13 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
         svg.pipe(span_start + supply_span, top_y, right_x - CORNER_R, top_y)
 
         for comp, cx, w in zip(supply_row, centers, widths):
+            # Node chips carry their name; the inlet/outlet chips (drawn as
+            # endpoints or boundaries depending on the loop) carry it as their
+            # label. Either way it is what a setpoint manager points at.
+            if comp.category in ("node", "endpoint", "boundary"):
+                key = comp.name if comp.category == "node" else comp.type_label
+                if key:
+                    node_centers[key] = cx
             if comp.category == "node":
                 svg.node(cx, top_y, comp)
             elif comp.category == "endpoint":
@@ -1769,13 +1853,83 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
     # (e.g. availability) act on the whole loop and keep a link to the supply
     # outlet. Gauges are collected and drawn last so they sit on top of the pipe.
     setpoint_gauges: list[tuple[float, float, CompInfo]] = []
-    if model.managers:
-        my = band_top + supply_band_h + 6 + COMP_H / 2
+
+    # Pinned managers: a chip in the lane under the node each one controls,
+    # joined to it by a short dashed drop. No crossing links, no repeated loop
+    # name, and the reader can see at a glance which component each governs.
+    lane_left = None
+    if pinned_mgrs:
+        lane_y = band_top + supply_band_h + 14 + MGR_H / 2
+        by_node: dict[str, list[CompInfo]] = {}
+        for mgr in pinned_mgrs:
+            by_node.setdefault(mgr.control_target, []).append(mgr)
+
+        placed = {n: node_centers[n] for n in by_node if n in node_centers}
+        for node_name, mgrs in by_node.items():
+            if node_name not in placed:
+                # Its node is not on the drawn row — keep it in the shared row.
+                floating_mgrs.extend(mgrs)
+
+        # Chips are all one width: the widest that still leaves a gap between
+        # neighbours *after* a chip on an edge node is pulled back inside the
+        # figure. Clamping narrows the gaps, so solve for it rather than
+        # iterating (the naive fixed point oscillates).
+        def _fits(w: float) -> bool:
+            clamped = sorted(
+                min(max(cx, inner_left + w / 2 + 4), inner_right - w / 2 - 4)
+                for cx in placed.values()
+            )
+            gap = min((b2 - a2 for a2, b2 in zip(clamped, clamped[1:])), default=1e9)
+            return gap >= w + 12
+
+        lo, hi = 116.0, 190.0
+        chip_w = lo
+        if _fits(hi):
+            chip_w = hi
+        else:
+            for _ in range(18):
+                mid_w = (lo + hi) / 2
+                if _fits(mid_w):
+                    lo = chip_w = mid_w
+                else:
+                    hi = mid_w
+
+        for node_name, mgrs in by_node.items():
+            cx = placed.get(node_name)
+            if cx is None:
+                continue
+            # Keep the chip inside the figure even when its node sits at the edge.
+            cx = min(max(cx, inner_left + chip_w / 2 + 4), inner_right - chip_w / 2 - 4)
+            lane_left = cx - chip_w / 2 if lane_left is None else min(lane_left, cx - chip_w / 2)
+            for k, mgr in enumerate(mgrs):
+                cy = lane_y + k * (MGR_H + 8)
+                # Starts below the node's own label so the dashes do not
+                # strike through the node name.
+                svg.add(
+                    f'<path d="M {placed[node_name]:.1f} {top_y + 28:.1f} '
+                    f'V {cy - MGR_H / 2 - 5:.1f} H {cx:.1f} V {cy - MGR_H / 2:.1f}" '
+                    f'class="ctrl-link" fill="none"/>'
+                )
+                svg.box(
+                    cx, cy, replace(mgr, type_label=_manager_chip_label(mgr)),
+                    w=chip_w, h=MGR_H,
+                )
+        # Lane caption, only where it fits clear of the leftmost chip.
+        caption = "Setpoint Control"
+        caption_w = len(caption) * 6.1
+        if lane_left is not None and lane_left - (inner_left + 14) > caption_w + 14:
+            svg.add(
+                f'<text x="{inner_left + 14:.1f}" y="{lane_y + 4:.1f}" '
+                f'class="band-label">{caption}</text>'
+            )
+
+    if floating_mgrs:
+        my = band_top + supply_band_h + 8 + COMP_H / 2
         mgr_w = 176
         mx = inner_right - mgr_w / 2 - 8
         gap = 10
         gauge_n = 0
-        for i, mgr in enumerate(model.managers):
+        for i, mgr in enumerate(floating_mgrs):
             cxx = mx - i * (mgr_w + gap)
             svg.box(cxx, my, mgr, w=mgr_w, h=COMP_H)
             box_right = cxx + mgr_w / 2
@@ -1804,14 +1958,6 @@ def _render_loop_svg(model: LoopModel) -> tuple[str, dict, int, int]:
             svg, model, inner_left, inner_right, bottom_y, demand_band_h,
             left_x, right_x,
         )
-
-    # --- closing verticals + rounded corners ---
-    svg.pipe(left_x, top_y + CORNER_R, left_x, bottom_y - CORNER_R)
-    svg.pipe(right_x, top_y + CORNER_R, right_x, bottom_y - CORNER_R)
-    svg.corner(left_x, top_y, CORNER_R, "tl")
-    svg.corner(right_x, top_y, CORNER_R, "tr")
-    svg.corner(left_x, bottom_y, CORNER_R, "bl")
-    svg.corner(right_x, bottom_y, CORNER_R, "br")
 
     # Setpoint dials sit on top of the loop pipe they are mounted on.
     for gx, gy, mgr in setpoint_gauges:
@@ -2242,7 +2388,8 @@ _CSS = """
 .osm-loop .band-outer {{ fill: #c7ccd3; stroke: #b3b9c2; stroke-width: 1; }}
 .osm-loop .band-hole {{ fill: #dfe3e8; stroke: none; }}
 .osm-loop .divider {{ stroke: #8b93a0; stroke-width: 1; stroke-dasharray: 5 4; }}
-.osm-loop .band-label {{ fill: #5b6470; font-size: 11px; }}
+.osm-loop .band-label {{ fill: #5b6470; font-size: 10px; font-weight: 600;
+  letter-spacing: 0.055em; text-transform: uppercase; }}
 .osm-loop .sizing-pill {{ fill: #ffffff; stroke: #c2a35a; stroke-width: 1.2;
   stroke-dasharray: 4 3; }}
 .osm-loop .sizing-pill-text {{ fill: #9a6a12; font-size: 11px; font-weight: 600; }}

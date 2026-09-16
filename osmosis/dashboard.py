@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from .mermaid import _idd_type, _type_label
 
 M2_TO_FT2 = 10.7639
+M3S_TO_CFM = 2118.88
 
 
 def _esc(text: str) -> str:
@@ -53,6 +54,21 @@ class LoopInfo:
 
 
 @dataclass
+class SpaceTypeLoadRow:
+    """Internal loads for one space type, area-weighted across its spaces."""
+
+    name: str
+    area_m2: float
+    lpd_w_m2: float                    # lighting power density
+    lpd_uniform: bool                  # same LPD on every space of this type
+    epd_w_m2: float                    # electric equipment power density
+    epd_uniform: bool
+    occ_m2_per_person: float | None    # None when the group has no occupants
+    occ_uniform: bool                  # same occupant density on every space
+    oa_cfm_per_ft2: float              # design outdoor air, total flow / area
+
+
+@dataclass
 class ModelSummary:
     building: str
     floor_area_m2: float
@@ -66,6 +82,7 @@ class ModelSummary:
     n_plant_loops: int
     n_zone_hvac: int
     space_type_areas: list[tuple[str, float]]
+    internal_loads: list[SpaceTypeLoadRow]
     zone_equipment: list[tuple[str, int]]
     plant_loops: list[LoopInfo]
     air_loops: list[LoopInfo]
@@ -146,6 +163,74 @@ def _air_loop_info(loop) -> LoopInfo:
     )
 
 
+def _space_oa_flow_m3s(space, area_m2: float, people: float) -> float:
+    """Design outdoor-air flow for one space, in m3/s.
+
+    Sums every DesignSpecification:OutdoorAir component (per-area, per-person,
+    flat flow, air-changes) regardless of the object's own ``outdoorAirMethod``
+    ("Sum" vs "Maximum") — an approximation for the rare "Maximum" case, exact
+    for "Sum" (the method this repo's factories always use).
+    ``Space.designSpecificationOutdoorAir()`` already resolves the normal
+    space -> space-type inheritance, so no separate space-type fallback here.
+    """
+    dsoa_opt = _safe(lambda: space.designSpecificationOutdoorAir())
+    if dsoa_opt is None or not _safe(lambda: dsoa_opt.is_initialized(), False):
+        return 0.0
+    dsoa = dsoa_opt.get()
+    per_area = _safe(lambda: dsoa.outdoorAirFlowperFloorArea(), 0.0) or 0.0
+    per_person = _safe(lambda: dsoa.outdoorAirFlowperPerson(), 0.0) or 0.0
+    flow = _safe(lambda: dsoa.outdoorAirFlowRate(), 0.0) or 0.0
+    ach = _safe(lambda: dsoa.outdoorAirFlowAirChangesperHour(), 0.0) or 0.0
+    volume = _safe(lambda: space.volume(), 0.0) or 0.0
+    return per_area * area_m2 + per_person * people + flow + ach * volume / 3600.0
+
+
+def _values_uniform(values: list[float]) -> bool:
+    """True when every value is within tolerance of the group's range.
+
+    A relative + absolute tolerance (rather than exact float equality) so
+    that a shared space-type-level load — which should compute identically on
+    every space — isn't flagged as "different" by floating-point noise, while
+    a load that genuinely varies space to space (e.g. a per-space process load
+    layered on a shared space-type equipment definition) still reads as mixed.
+    """
+    if len(values) <= 1:
+        return True
+    lo, hi = min(values), max(values)
+    tol = max(1e-6, 1e-4 * max(abs(lo), abs(hi)))
+    return (hi - lo) <= tol
+
+
+def _space_type_load_row(name: str, rows: list[tuple[float, float, float, float, float]]) -> SpaceTypeLoadRow:
+    """Aggregate one space type's per-space (area, lpd, epd, people, oa_m3s) rows."""
+    total_area = sum(r[0] for r in rows)
+    total_people = sum(r[3] for r in rows)
+    total_oa_m3s = sum(r[4] for r in rows)
+
+    lpd_avg = sum(r[0] * r[1] for r in rows) / total_area if total_area else 0.0
+    epd_avg = sum(r[0] * r[2] for r in rows) / total_area if total_area else 0.0
+    occ_m2_per_person = (total_area / total_people) if total_people > 0 else None
+    oa_cfm_per_ft2 = (
+        (total_oa_m3s * M3S_TO_CFM) / (total_area * M2_TO_FT2) if total_area else 0.0
+    )
+
+    # Occupancy uniformity is checked on density (people/m2), not the derived
+    # m2/person, so an unoccupied space reads as "0", not an undefined ratio.
+    occ_density = [(r[3] / r[0]) if r[0] > 0 else 0.0 for r in rows]
+
+    return SpaceTypeLoadRow(
+        name=name,
+        area_m2=total_area,
+        lpd_w_m2=lpd_avg,
+        lpd_uniform=_values_uniform([r[1] for r in rows]),
+        epd_w_m2=epd_avg,
+        epd_uniform=_values_uniform([r[2] for r in rows]),
+        occ_m2_per_person=occ_m2_per_person,
+        occ_uniform=_values_uniform(occ_density),
+        oa_cfm_per_ft2=oa_cfm_per_ft2,
+    )
+
+
 def _envelope(model) -> list[tuple[str, str]]:
     """Best-effort envelope metrics; any that fail are simply omitted."""
     rows: list[tuple[str, str]] = []
@@ -184,6 +269,9 @@ def extract_model_summary(model) -> ModelSummary:
     floor_area = 0.0
     conditioned = 0.0
     type_areas: dict[str, float] = defaultdict(float)
+    # Per space type: (area, lpd, epd, people, oa_m3s) for every space of that
+    # type, feeding the internal-loads table (space-type-uniformity check).
+    type_loads: dict[str, list[tuple[float, float, float, float, float]]] = defaultdict(list)
     for space in spaces:
         area = _safe(lambda: space.floorArea(), 0.0) or 0.0
         floor_area += area
@@ -199,9 +287,20 @@ def extract_model_summary(model) -> ModelSummary:
             if str(zone.get().handle()) in conditioned_zone_ids:
                 conditioned += area
 
+        if area > 0:
+            lpd = _safe(lambda: space.lightingPowerPerFloorArea(), 0.0) or 0.0
+            epd = _safe(lambda: space.electricEquipmentPowerPerFloorArea(), 0.0) or 0.0
+            people = _safe(lambda: space.numberOfPeople(), 0.0) or 0.0
+            oa_m3s = _space_oa_flow_m3s(space, area, people)
+            type_loads[st_name].append((area, lpd, epd, people, oa_m3s))
+
     space_type_areas = sorted(
         type_areas.items(), key=lambda kv: kv[1], reverse=True
     )
+    internal_loads = [
+        _space_type_load_row(name, type_loads.get(name, []))
+        for name, _ in space_type_areas
+    ]
 
     equip_counts = Counter(_type_label(z) for z in zone_hvac)
     zone_equipment = sorted(
@@ -221,6 +320,7 @@ def extract_model_summary(model) -> ModelSummary:
         n_plant_loops=len(plant_loops),
         n_zone_hvac=len(zone_hvac),
         space_type_areas=space_type_areas,
+        internal_loads=internal_loads,
         zone_equipment=zone_equipment,
         plant_loops=[_plant_loop_info(p) for p in plant_loops],
         air_loops=[_air_loop_info(a) for a in air_loops],
@@ -304,6 +404,48 @@ def _legend_rows(slices: list[tuple[str, float, str]], total: float) -> str:
     return "".join(rows)
 
 
+def _il_cls(uniform: bool) -> str:
+    return "il-ok" if uniform else "il-mixed"
+
+
+def _internal_loads_table(rows: list[SpaceTypeLoadRow]) -> str:
+    """Space-type internal-loads table: LPD, EPD, occupancy, outdoor air.
+
+    LPD/EPD/occupancy cells are colored green when every space of that type
+    computes the same value (a shared space-type-level load, unmodified per
+    space) and yellow when they differ (a per-space override or additional
+    load). Outdoor air is left uncolored — a per-person OA component varies
+    with occupancy by design, so "different" there is not itself a finding.
+    """
+    if not rows:
+        body = '<tr><td colspan="6" class="empty">No spaces.</td></tr>'
+    else:
+        trs = []
+        for r in rows:
+            occ = f"{r.occ_m2_per_person:.1f}" if r.occ_m2_per_person else "—"
+            trs.append(
+                f'<tr>'
+                f'<td class="il-name" title="{_esc(r.name)}">{_esc(r.name)}</td>'
+                f'<td class="il-num">{_fmt(r.area_m2)}</td>'
+                f'<td class="il-num {_il_cls(r.lpd_uniform)}">{r.lpd_w_m2:.1f}</td>'
+                f'<td class="il-num {_il_cls(r.epd_uniform)}">{r.epd_w_m2:.1f}</td>'
+                f'<td class="il-num {_il_cls(r.occ_uniform)}">{occ}</td>'
+                f'<td class="il-num">{r.oa_cfm_per_ft2:.2f}</td>'
+                f'</tr>'
+            )
+        body = "".join(trs)
+    return (
+        '<table class="il-table"><thead><tr>'
+        "<th>Space Type</th><th>Area<br>m²</th><th>LPD<br>W/m²</th>"
+        "<th>EPD<br>W/m²</th><th>Occ.<br>m²/p</th><th>OA<br>cfm/ft²</th>"
+        f"</tr></thead><tbody>{body}</tbody></table>"
+        '<div class="il-note">'
+        '<span class="il-dot il-dot-ok"></span>uniform across space type'
+        '<span class="il-dot il-dot-mixed"></span>varies by space'
+        "</div>"
+    )
+
+
 def _bar_rows(items: list[tuple[str, int]]) -> str:
     if not items:
         return '<div class="empty">No zone HVAC equipment in this model.</div>'
@@ -375,8 +517,29 @@ _CSS = """
 #{wid} .card h3 {{ margin: 0 0 10px; font-size: 13px; font-weight: 700;
   color: #334155; }}
 #{wid} .card.full {{ grid-column: 1 / -1; }}
-#{wid} .pie-wrap {{ display: flex; gap: 16px; align-items: center; }}
+#{wid} .il-wrap {{ display: flex; gap: 20px; align-items: flex-start; flex-wrap: wrap; }}
+#{wid} .pie-wrap {{ display: flex; gap: 16px; align-items: center; flex: none; }}
 #{wid} .legend {{ flex: 1 1 auto; min-width: 0; }}
+#{wid} .il-table-wrap {{ flex: 1 1 360px; min-width: 300px; overflow-x: auto; }}
+#{wid} .il-table {{ border-collapse: collapse; width: 100%; font-size: 11px; }}
+#{wid} .il-table th {{ text-align: right; color: #5b6470; font-weight: 600;
+  font-size: 9px; text-transform: uppercase; letter-spacing: .02em;
+  line-height: 1.3; padding: 3px 6px; border-bottom: 1px solid #d7dce3; }}
+#{wid} .il-table th:first-child {{ text-align: left; }}
+#{wid} .il-table td {{ padding: 3px 6px; border-bottom: 1px solid #eef1f5; }}
+#{wid} .il-table td.il-num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+#{wid} .il-name {{ max-width: 150px; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; }}
+#{wid} .il-ok {{ background: #dcfce7; color: #166534; border-radius: 4px;
+  font-weight: 600; }}
+#{wid} .il-mixed {{ background: #fef9c3; color: #854d0e; border-radius: 4px;
+  font-weight: 600; }}
+#{wid} .il-note {{ margin-top: 6px; font-size: 10px; color: #64748b; }}
+#{wid} .il-dot {{ display: inline-block; width: 9px; height: 9px; border-radius: 2px;
+  margin: 0 5px 0 10px; vertical-align: middle; }}
+#{wid} .il-dot:first-child {{ margin-left: 0; }}
+#{wid} .il-dot-ok {{ background: #4ade80; }}
+#{wid} .il-dot-mixed {{ background: #facc15; }}
 #{wid} .lg-row {{ display: flex; align-items: center; gap: 8px; padding: 2px 0;
   font-size: 12px; }}
 #{wid} .sw {{ width: 11px; height: 11px; border-radius: 3px; flex: none; }}
@@ -458,6 +621,7 @@ class ModelDashboard:
         total = sum(a for _, a in ranked)
         donut = _donut_svg(slices, total)
         legend = _legend_rows(slices, total) or '<div class="empty">No spaces.</div>'
+        loads_table = _internal_loads_table(s.internal_loads)
 
         return f"""
 <div id="{wid}">
@@ -469,8 +633,11 @@ class ModelDashboard:
   <div class="kpi-row">{kpis}</div>
   <div class="grid">
     <div class="card full">
-      <h3>Floor Area by Space Type</h3>
-      <div class="pie-wrap">{donut}<div class="legend">{legend}</div></div>
+      <h3>Floor Area &amp; Internal Loads by Space Type</h3>
+      <div class="il-wrap">
+        <div class="pie-wrap">{donut}<div class="legend">{legend}</div></div>
+        <div class="il-table-wrap">{loads_table}</div>
+      </div>
     </div>
     <div class="card">
       <h3>Zone Equipment</h3>
