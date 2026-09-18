@@ -945,14 +945,23 @@ class Model(OsmObject):
     def show(self) -> None:
         """Render a "model at a glance" dashboard in a Jupyter notebook.
 
-        Summarizes the whole model: headline KPIs (floor area, zone/space/loop
-        counts), a floor-area-by-space-type donut, a zone-equipment bar chart,
-        and compact cards for the plant loops, air loops, and building
-        envelope.
+        An "Overview" tab summarizes the whole model: headline KPIs (floor
+        area, zone/space/loop counts), a floor-area-and-internal-loads-by-
+        space-type table beside its donut, a zone-equipment bar chart, and
+        compact cards for the plant loops, air loops, and building envelope.
+        Alongside it, Schedules / Zones / Air Loops / Plants tabs embed the
+        full interactive galleries of ``model.schedule_constants``
+        (sub-tabbed with ``model.schedule_rulesets``), ``model.thermal_zones``,
+        ``model.air_loops`` (sub-tabbed with
+        ``model.air_loop_hvac_dedicated_outdoor_air_systems``), and
+        ``model.plants`` — each the same widget as calling that collection's
+        own ``.show()``. Building every diagram is eager (one static HTML
+        payload, no lazy server round-trip), so this can be slow to render on
+        a model with many zones or schedules.
         """
         from .dashboard import render_model
 
-        dashboard = render_model(self._os_obj)
+        dashboard = render_model(self)
         try:
             from IPython.display import HTML, display
 

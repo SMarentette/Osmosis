@@ -1,10 +1,12 @@
 """A "model at a glance" dashboard for a Jupyter notebook.
 
-``Model.show()`` renders this: a self-contained HTML/SVG panel summarizing the
-whole OpenStudio model — headline KPIs (floor area, zone/space/loop counts), a
-space-type-by-area donut, a zone-equipment bar chart, and compact cards for the
-plant loops, air loops, and building envelope. No external dependencies; the
-markup is inline so it travels with the notebook.
+``Model.show()`` renders this: a self-contained HTML/SVG panel with an
+"Overview" tab (headline KPIs, a space-type-by-area donut and internal-loads
+table, a zone-equipment bar chart, and compact cards for the plant loops, air
+loops, and building envelope), plus Schedules / Zones / Air Loops / Plants
+tabs that embed the same interactive galleries as calling
+``model.schedule_constants.show()`` etc. directly. No external dependencies;
+the markup is inline so it travels with the notebook.
 """
 
 from __future__ import annotations
@@ -572,14 +574,101 @@ _CSS = """
 #{wid} .mx-v {{ font-weight: 600; }}
 #{wid} .empty {{ color: #94a3b8; font-style: italic; font-size: 12px;
   padding: 6px 0; }}
+#{wid} .tab-strip {{ display: flex; gap: 4px; border-bottom: 1px solid #d7dce3;
+  margin-bottom: 12px; flex-wrap: wrap; }}
+#{wid} .tab-btn {{ cursor: pointer; border: 1px solid transparent;
+  border-bottom: none; border-radius: 6px 6px 0 0; padding: 7px 14px;
+  margin-bottom: -1px; background: transparent; color: #5b6470; font: inherit;
+  font-weight: 600; font-size: 13px; }}
+#{wid} .tab-btn:hover {{ color: #1f2933; }}
+#{wid} .tab-btn.active {{ color: #1f2933; background: #fff;
+  border-color: #d7dce3 #d7dce3 #fff; }}
+#{wid} .tab-panel {{ display: none; }}
+#{wid} .tab-panel.active {{ display: block; }}
+#{wid} .tab-strip.sub {{ border-bottom: none; margin-bottom: 10px; gap: 6px; }}
+#{wid} .tab-strip.sub .tab-btn {{ border: 1px solid #d7dce3; border-radius: 999px;
+  padding: 4px 12px; margin-bottom: 0; font-size: 12px; background: #fff; }}
+#{wid} .tab-strip.sub .tab-btn.active {{ background: #2563eb; color: #fff;
+  border-color: #2563eb; }}
+"""
+
+# Scoped to #{wid} so several dashboards can sit on one page without cross-
+# talk. Each ``.tab-strip`` toggles only its own next-sibling ``.tab-panels``,
+# walking that container's *direct* children only (not `querySelectorAll`),
+# so a sub-tab strip nested inside one tab's content switches independently
+# of the outer strip that contains it.
+_TABS_JS = """
+(function() {{
+  var root = document.getElementById("{wid}");
+  if (!root) return;
+  Array.prototype.slice.call(root.querySelectorAll('.tab-strip')).forEach(function(strip) {{
+    var panels = strip.nextElementSibling;
+    if (!panels || !panels.classList.contains('tab-panels')) return;
+    Array.prototype.slice.call(strip.querySelectorAll('.tab-btn')).forEach(function(btn) {{
+      btn.addEventListener('click', function() {{
+        var tid = btn.getAttribute('data-tab');
+        Array.prototype.slice.call(strip.querySelectorAll('.tab-btn')).forEach(function(b) {{
+          b.classList.toggle('active', b === btn);
+        }});
+        Array.prototype.slice.call(panels.children).forEach(function(p) {{
+          if (!p.classList.contains('tab-panel')) return;
+          p.classList.toggle('active', p.getAttribute('data-tab') === tid);
+        }});
+      }});
+    }});
+  }});
+}})();
 """
 
 
-class ModelDashboard:
-    """IPython-displayable "model at a glance" dashboard."""
+def _tabs_html(tabs: list[tuple[str, str]], *, sub: bool = False, active: int = 0) -> str:
+    """A client-side tab strip: *tabs* is a list of ``(label, content_html)``.
 
-    def __init__(self, summary: ModelSummary):
+    Nesting works for free — build a second, ``sub=True`` strip and place it
+    inside one tab's own content; the shared ``_TABS_JS`` above only touches
+    each strip's own sibling panel container, so the inner strip switches
+    without disturbing the outer one.
+    """
+    strip_cls = "tab-strip sub" if sub else "tab-strip"
+    buttons = []
+    panels = []
+    for i, (label, content) in enumerate(tabs):
+        is_active = " active" if i == active else ""
+        buttons.append(f'<button class="tab-btn{is_active}" data-tab="{i}">{_esc(label)}</button>')
+        panels.append(f'<div class="tab-panel{is_active}" data-tab="{i}">{content}</div>')
+    return (
+        f'<div class="{strip_cls}">{"".join(buttons)}</div>'
+        f'<div class="tab-panels">{"".join(panels)}</div>'
+    )
+
+
+def _tab_or_empty(build) -> str:
+    """Run a gallery-building callable, falling back to a quiet empty state.
+
+    A single broken tab (e.g. an SDK edge case in one collection) shouldn't
+    take down the rest of the dashboard.
+    """
+    try:
+        return build()
+    except Exception as exc:
+        return f'<div class="empty">Could not render this tab: {_esc(exc)}</div>'
+
+
+class ModelDashboard:
+    """IPython-displayable "model at a glance" dashboard.
+
+    ``model``, when given, is the *wrapped* Osmosis ``Model`` (not the raw SDK
+    object ``summary`` was extracted from) — it's what lets ``_repr_html_``
+    build the Schedules / Zones / Air Loops / Plants tabs from
+    ``model.schedule_constants`` etc., the exact same
+    ``DiagramCollection``s those properties normally return. ``None`` (the
+    default, for a caller that only has a ``ModelSummary``) renders just the
+    Overview content, with no tab strip at all.
+    """
+
+    def __init__(self, summary: ModelSummary, model=None):
         self.summary = summary
+        self.model = model
 
     def _repr_mimebundle_(self, include=None, exclude=None):
         return {"text/html": self._repr_html_()}
@@ -623,13 +712,7 @@ class ModelDashboard:
         legend = _legend_rows(slices, total) or '<div class="empty">No spaces.</div>'
         loads_table = _internal_loads_table(s.internal_loads)
 
-        return f"""
-<div id="{wid}">
-  <style>{css}</style>
-  <div class="dash-head">
-    <span class="t">{_esc(s.building or 'Model')}</span>
-    <span class="s">{_area_str(s.floor_area_m2)} · {s.n_zones} zones · {s.n_spaces} spaces · {s.n_space_types} space types</span>
-  </div>
+        overview_html = f"""
   <div class="kpi-row">{kpis}</div>
   <div class="grid">
     <div class="card full">
@@ -656,9 +739,65 @@ class ModelDashboard:
       {_loop_rows(s.air_loops, 'No air loops.')}
     </div>
   </div>
+"""
+
+        model = self.model
+        if model is not None:
+            schedules_html = _tab_or_empty(lambda: _tabs_html(
+                [
+                    ("Constants", model.schedule_constants._build_gallery()._repr_html_()),
+                    ("Rulesets", model.schedule_rulesets._build_gallery(
+                        title="Rule-Based Schedules")._repr_html_()),
+                ],
+                sub=True,
+            ))
+            zones_html = _tab_or_empty(
+                lambda: model.thermal_zones._build_gallery()._repr_html_()
+            )
+            air_loops_html = _tab_or_empty(lambda: _tabs_html(
+                [
+                    ("Air Loops", model.air_loops._build_gallery()._repr_html_()),
+                    ("Dedicated OA Systems",
+                     model.air_loop_hvac_dedicated_outdoor_air_systems._build_gallery()._repr_html_()),
+                ],
+                sub=True,
+            ))
+            plants_html = _tab_or_empty(
+                lambda: model.plants._build_gallery()._repr_html_()
+            )
+            body = _tabs_html([
+                ("Overview", overview_html),
+                ("Schedules", schedules_html),
+                ("Zones", zones_html),
+                ("Air Loops", air_loops_html),
+                ("Plants", plants_html),
+            ])
+            script = f"<script>{_TABS_JS.format(wid=wid)}</script>"
+        else:
+            # No wrapped Model to build the other tabs from — Overview only,
+            # matching this class's pre-tabs behavior.
+            body = overview_html
+            script = ""
+
+        return f"""
+<div id="{wid}">
+  <style>{css}</style>
+  <div class="dash-head">
+    <span class="t">{_esc(s.building or 'Model')}</span>
+    <span class="s">{_area_str(s.floor_area_m2)} · {s.n_zones} zones · {s.n_spaces} spaces · {s.n_space_types} space types</span>
+  </div>
+  {body}
+  {script}
 </div>
 """
 
 
 def render_model(model) -> ModelDashboard:
-    return ModelDashboard(extract_model_summary(model))
+    """Build the dashboard for ``model``, the *wrapped* Osmosis ``Model``.
+
+    Extraction for the Overview tab still works off the raw SDK object
+    (``model.raw``); the wrapped ``model`` itself is kept on the returned
+    ``ModelDashboard`` so its ``_repr_html_`` can build the Schedules / Zones
+    / Air Loops / Plants tabs from ``model.schedule_constants`` and friends.
+    """
+    return ModelDashboard(extract_model_summary(model.raw), model)

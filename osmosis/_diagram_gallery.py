@@ -399,6 +399,20 @@ class DiagramCollection(list):
 
     _gallery_title = "Diagrams"
 
+    def _build_gallery(
+        self, width: int | str = "100%", title: str | None = None
+    ) -> DiagramGallery:
+        """Build the :class:`DiagramGallery` for this collection without
+        displaying it — the shared step behind ``show()`` and behind
+        embedding this collection as a tab in ``Model.show()``."""
+        items: list[_GalleryItem] = []
+        for obj in self:
+            diagram_id = "dg" + uuid.uuid4().hex[:10]
+            name, type_label = _item_label(obj)
+            html_str = _render_item_html(obj, diagram_id, width)
+            items.append(_GalleryItem(diagram_id, name, type_label, html_str))
+        return DiagramGallery(items, title=title or self._gallery_title)
+
     def show(self, width: int | str = "100%", title: str | None = None) -> None:
         """Render a searchable gallery of every item's interactive diagram.
 
@@ -407,14 +421,7 @@ class DiagramCollection(list):
         parameter panel are applied to every other selected diagram with a
         matching component type and field, ready for ``model.save(...)``.
         """
-        items: list[_GalleryItem] = []
-        for obj in self:
-            diagram_id = "dg" + uuid.uuid4().hex[:10]
-            name, type_label = _item_label(obj)
-            html_str = _render_item_html(obj, diagram_id, width)
-            items.append(_GalleryItem(diagram_id, name, type_label, html_str))
-
-        gallery = DiagramGallery(items, title=title or self._gallery_title)
+        gallery = self._build_gallery(width, title)
         from ._bridge import display_diagram
 
         display_diagram(gallery._repr_html_())
