@@ -942,6 +942,28 @@ class Model(OsmObject):
             count += wrap(raw).autosize_all()
         return count
 
+    def schematic(self, **kwargs):
+        """Build a report-ready HVAC schematic of this model.
+
+        Draws the engineering system an engineer expects to see - plant, DOAS,
+        air handling systems, terminals and zone groups - rather than the
+        OpenStudio object graph::
+
+            schematic = model.schematic(style="default")
+            schematic.save("hvac_schematic.svg")
+
+        Keyword args are forwarded to
+        :func:`osmosis.schematic.model_schematic`; ``view``, ``detail``,
+        ``style``, ``zone_grouping``, ``title``, ``aliases`` and the report
+        metadata options are the common ones. Returns a
+        :class:`~osmosis.schematic.api.Schematic`, which renders itself in a
+        notebook and carries ``graph``, ``summary()``, ``caption()`` and
+        ``validate()``.
+        """
+        from .schematic import model_schematic
+
+        return model_schematic(self, **kwargs)
+
     def show(self) -> None:
         """Render a "model at a glance" dashboard in a Jupyter notebook.
 
