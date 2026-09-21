@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from .infiltration import InfiltrationStandard
     from .weather_file import WeatherFile
     from .building import Building
+    from .utility_cost import UtilityCost
 
 # Lets get_by_name(SomeWrapper, ...) be typed as returning SomeWrapper.
 _T = TypeVar("_T", bound=OsmObject)
@@ -531,6 +532,30 @@ class Model(OsmObject):
         from .weather_file import WeatherFile
 
         return WeatherFile.set_from_epw(self, epw_path)
+
+    @property
+    def utility_costs(self) -> list["OsmObject"]:
+        """Wrapped ``UtilityCost:Tariff`` objects currently in the model."""
+        return [
+            wrap(obj)
+            for obj in self._os_obj.getObjectsByType(
+                openstudio.IddObjectType("OS_UtilityCost_Tariff")
+            )
+        ]
+
+    @utility_costs.setter
+    def utility_costs(self, utility_costs: "UtilityCost") -> None:
+        """Write a :class:`~osmosis.utility_cost.UtilityCost` into the model.
+
+        Replaces any tariffs a previous assignment added, so reassigning is
+        safe to rerun::
+
+            model.utility_costs = UtilityCost(
+                Utility(utility_type=UtilityType.ELECTRICITY,
+                        simple_rate=0.12, units=UtilityUnits.DOLLAR_PER_KWH),
+            )
+        """
+        utility_costs.apply(self)
 
     def add_design_days(
         self,

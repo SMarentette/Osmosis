@@ -87,6 +87,7 @@ from .standards import (
     ScheduleTemplates,
 )
 from .infiltration import InfiltrationStandard
+from .utility_cost import Utility, UtilityCost, UtilityType, UtilityUnits
 
 # ---- Type namespace on OsmObject -------------------------------------------
 # Allows readable type references in collect_by_name and get_by_name:
@@ -181,6 +182,10 @@ __all__ = [
     "ScheduleTemplates",
     "VentilationStandard",
     "InfiltrationStandard",
+    "Utility",
+    "UtilityCost",
+    "UtilityType",
+    "UtilityUnits",
     "wrap",
     "wrap_collection",
     "register_custom_wrapper",
