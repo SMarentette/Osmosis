@@ -15,7 +15,7 @@ Osmosis is named for smooth flow as the library absorbs OpenStudio's rough edges
 ## Installation
 
 ```bash
-pip install git+https://github.com/SMarentette/osmosis-core.git
+pip install git+https://github.com/SMarentette/osmosis.git
 ```
 
 This also installs the `openstudio` Python bindings.
