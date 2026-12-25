@@ -1,6 +1,6 @@
 ---
 name: osmosis-openstudio
-description: Generate Python code using Osmosis, a Pythonic wrapper around the OpenStudio SDK for building energy modeling (OpenStudio/EnergyPlus). Use this when the user asks to create, edit, query, or visualize OpenStudio models (.osm files) — air loops, plant loops, thermal zones, spaces, HVAC coils/fans, zone HVAC equipment, schedules, setpoint managers, additional properties — or to convert HVAC cutsheet values (cfm, MBh, hp, in H2O, EER/IEER, F) into the SI units OpenStudio/EnergyPlus expect. Osmosis replaces SWIG boilerplate (getX().get(), setX(), positional constructors) with snake_case attribute access.
+description: Generate Python code using Osmosis, a Pythonic wrapper around the OpenStudio SDK for building energy modeling (OpenStudio/EnergyPlus). Use this when the user asks to create, edit, or query OpenStudio models (.osm files) — air loops, plant loops, thermal zones, spaces, HVAC coils/fans, zone HVAC equipment, schedules, setpoint managers, additional properties — or to convert HVAC cutsheet values (cfm, MBh, hp, in H2O, EER/IEER, F) into the SI units OpenStudio/EnergyPlus expect. Osmosis replaces SWIG boilerplate (getX().get(), setX(), positional constructors) with snake_case attribute access.
 ---
 
 # Osmosis — writing OpenStudio model code
@@ -81,10 +81,10 @@ model.schedule_sets          # list[DefaultScheduleSet]
 
 ```python
 office = model.add_space_type("Open Office")
-zone   = model.add_thermal_zone("Core Zone")
-space  = model.add_space("Office 101")
-space.set_space_type(office)
-space.set_thermal_zone(zone)
+zone   = model.thermal_zone.create(name="Core Zone")
+space  = model.space.create(name="Office 101")
+space.space_type = office
+space.thermal_zone = zone
 
 zone.add_space(space)
 zone.set_sizing_supply_air_temperatures(cooling=12.8, heating=43.0)
@@ -117,7 +117,6 @@ loop.add_branch_with_terminal(zone, terminal)
 # accessors
 loop.supply_outlet_node, loop.demand_inlet_node
 loop.coils, loop.fans, loop.supply_components, loop.setpoint_managers
-loop.show()                              # interactive Mermaid diagram in Jupyter
 ```
 
 > Multi-speed DX coils can't go directly on the supply side — wrap them in
@@ -129,7 +128,6 @@ loop.show()                              # interactive Mermaid diagram in Jupyte
 loop = model.plant_loop.create(name="Hot Water Loop")
 loop.add_supply(boiler).add_pump(pump).add_demand(coil1, coil2).add_manager(spm)
 loop.supply_outlet_node, loop.loop_temperature_setpoint_node
-loop.show()
 ```
 
 ### Coils
@@ -320,5 +318,4 @@ Every conversion has an inverse (`w_to_mbh`, `pa_to_in_h2o`, `cop_to_eer`, `c_to
 - `model.save_as(path)` raises if the file exists — use `model.save(path, overwrite=True)`.
 - `addToNode` / branch additions return booleans in the SDK; Osmosis raises a descriptive
   error when they fail (component already connected, wrong loop type, etc.).
-- `.show()` renders only in Jupyter/notebook HTML contexts.
 - Prefer passing wrapped objects to `.create()`/`add_*` — raw SWIG objects are accepted too.

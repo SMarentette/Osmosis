@@ -21,11 +21,9 @@ from .electric_equipment import ElectricEquipment
 
 if TYPE_CHECKING:
     from .plant_loop import PlantLoop
-    from ._diagram_gallery import DiagramCollection
-    from .standards.templates import SpaceTemplate, VentilationTemplate
+    from .schedule_ruleset import ScheduleRuleset
     from .construction_set import DefaultConstructionSet
     from .construction import Construction
-    from .infiltration import InfiltrationStandard
     from .weather_file import WeatherFile
     from .building import Building
     from .utility_cost import UtilityCost
@@ -195,124 +193,6 @@ class Model(OsmObject):
             numeric_type=numeric_type,
         )
 
-    def load_space_templates(
-        self,
-        templates: "SpaceTemplate | list[SpaceTemplate]",
-        *,
-        display_names=None,
-        sb_10: bool = False,
-        name: str | None = None,
-        schedule_set: DefaultScheduleSet | None = None,
-    ) -> "SpaceType | list[SpaceType]":
-        """Create one or more SpaceTypes from standard-scoped space templates.
-
-        Idempotent by name: a SpaceType that already exists by the target name
-        is reused, so re-running a load cell won't create "… 1"/"… 2" copies.
-
-        Args:
-            templates: A ``SpaceTemplate`` (e.g.
-                ``SpaceTemplateStandards.NECB_2020.DWELLING_UNIT``) or a list of
-                them. Each template carries its own standard.
-            display_names: Optional name(s) for the created SpaceType(s) — a
-                single string or a list parallel to ``templates``. Omit to name
-                each after its catalog template.
-            sb_10: NECB only — override lighting power density from the SB-10
-                table when a fuzzy match scores above threshold.
-            name: Convenience alias for ``display_names`` for a single template.
-            schedule_set: A ``DefaultScheduleSet`` to set as each new
-                SpaceType's default schedule set.
-
-        Returns:
-            The created ``SpaceType``, or a list when a list of templates was
-            supplied.
-        """
-        from .standards.loader import load_space_templates
-
-        return load_space_templates(
-            self,
-            templates,
-            display_names=display_names,
-            sb_10=sb_10,
-            name=name,
-            schedule_set=schedule_set,
-        )
-
-    # Singular alias (accepts one template or a list).
-    load_space_template = load_space_templates
-
-    def load_ventilation_templates(
-        self,
-        templates: "VentilationTemplate | list[VentilationTemplate]",
-        *,
-        display_names=None,
-        name: str | None = None,
-    ):
-        """Create DesignSpecificationOutdoorAir spec(s) from ASHRAE 62.1 rates.
-
-        Idempotent by name: an existing spec with the target name is reused, so
-        re-running a load cell won't create "… 1"/"… 2" duplicates.
-
-        Args:
-            templates: A ``VentilationTemplate`` (e.g.
-                ``VentilationStandard.ASHRAE_62_1_2019.OFFICES_OFFICE_SPACE``)
-                or a list of them. Each template carries its own 62.1 edition.
-            display_names: Optional name(s) for the created spec(s) — a single
-                string or a list parallel to ``templates``. Omit to name each
-                after its catalog template.
-            name: Convenience alias for ``display_names`` for a single template.
-
-        Returns:
-            The created ``DesignSpecificationOutdoorAir``, or a list when a list
-            of templates was supplied. Assign one with
-            ``space.outdoor_air_definition = spec``.
-        """
-        from .standards.loader import load_ventilation_templates
-
-        return load_ventilation_templates(
-            self, templates, display_names=display_names, name=name
-        )
-
-    # Singular alias (accepts one template or a list).
-    load_ventilation_template = load_ventilation_templates
-
-    def create_schedule_set(
-        self,
-        name: str,
-        schedules,
-    ) -> DefaultScheduleSet:
-        """Create a DefaultScheduleSet from a list of ``ScheduleTemplates``.
-
-        Each schedule is built (or reused by name) and assigned to the matching
-        slot by its catalog category. Schedules without a slot (Fan, Thermostat,
-        Processes) are still created but left unassigned. Idempotent by name: an
-        existing set with this name is returned unchanged (no duplicate).
-        """
-        from .standards.loader import create_schedule_set
-
-        return create_schedule_set(self, name, schedules)
-
-    def add_schedule(self, schedules):
-        """Build ScheduleRuleset(s) from one or more ``ScheduleTemplates``.
-
-        Idempotent by name: a schedule already in the model is reused rather
-        than duplicated, so calling this twice won't create copies. Example::
-
-            model.add_schedule(ScheduleTemplates.NECB_A_SERVICE_WATER_HEATING)
-
-        Args:
-            schedules: A ``ScheduleTemplates`` member or a list of them.
-
-        Returns:
-            The created/reused ``ScheduleRuleset``, or a list when a list was
-            supplied.
-        """
-        from .standards.loader import add_schedule
-
-        return add_schedule(self, schedules)
-
-    # Plural alias (accepts one template or a list).
-    add_schedules = add_schedule
-
     def create_construction_set(
         self,
         prefix: str,
@@ -413,33 +293,6 @@ class Model(OsmObject):
         """
         zones = self._os_obj.getClimateZones()
         return [zone.value() for zone in zones.climateZones()]
-
-    def set_infiltration_standard(
-        self,
-        standard: "InfiltrationStandard",
-        *,
-        include_roofs: bool | None = None,
-        ground_floor: str | None = None,
-    ) -> dict:
-        """Apply an infiltration standard's air-leakage rate to every space.
-
-        Sets a ``SpaceInfiltrationDesignFlowRate`` on each space (replacing any
-        existing infiltration) and returns a summary dict with the resolved
-        rates (``IAWG``, ``I75``), envelope area ``S``, above-grade area ``A``,
-        the OpenStudio design rate/method, and a per-space breakdown.
-
-        Args:
-            standard: An ``InfiltrationStandard`` member.
-            include_roofs: Override whether roofs count toward the leakage area;
-                defaults to the standard's value.
-            ground_floor: Building-story name to treat as the ground floor;
-                auto-detected when omitted.
-        """
-        from .infiltration import set_infiltration_standard
-
-        return set_infiltration_standard(
-            self, standard, include_roofs=include_roofs, ground_floor=ground_floor
-        )
 
     def add_people(
         self,
@@ -607,85 +460,57 @@ class Model(OsmObject):
         return self.air_loop_hvac
         
     @property
-    def air_loops(self) -> "DiagramCollection":
-        """All air loops, as a gallery-aware collection (``.show()``)."""
-        from ._diagram_gallery import DiagramCollection
-
-        col = DiagramCollection(
+    def air_loops(self) -> "list[OsmObject]":
+        """All air loops."""
+        return [
             wrap(air_loop) for air_loop in self._os_obj.getAirLoopHVACs()
-        )
-        col._gallery_title = "Air Loops"
-        return col
+        ]
 
     @property
-    def plant_loops(self) -> "DiagramCollection":
-        """All plant loops, as a gallery-aware collection (``.show()``)."""
-        from ._diagram_gallery import DiagramCollection
-
-        col = DiagramCollection(
+    def plant_loops(self) -> "list[OsmObject]":
+        """All plant loops."""
+        return [
             wrap(plant_loop) for plant_loop in self._os_obj.getPlantLoops()
-        )
-        col._gallery_title = "Plant Loops"
-        return col
+        ]
 
     @property
-    def plants(self) -> "DiagramCollection":
+    def plants(self) -> "list[OsmObject]":
         """Alias for :attr:`plant_loops`."""
         return self.plant_loops
 
     @property
-    def thermal_zones(self) -> "DiagramCollection":
-        """All thermal zones, as a gallery-aware collection (``.show()``)."""
-        from ._diagram_gallery import DiagramCollection
-
-        col = DiagramCollection(
+    def thermal_zones(self) -> "list[OsmObject]":
+        """All thermal zones."""
+        return [
             wrap(zone) for zone in self._os_obj.getThermalZones()
-        )
-        col._gallery_title = "Thermal Zones"
-        return col
+        ]
 
     @property
-    def schedule_rulesets(self) -> "DiagramCollection":
-        """All ScheduleRulesets, as a gallery-aware collection (``.show()``).
-
-        ``.show()`` renders a searchable list of every rule-based schedule, each
-        plotted as a 24-hour step chart (Weekday / Saturday / Sunday toggles).
-        """
-        from ._diagram_gallery import DiagramCollection
-
-        col = DiagramCollection(
+    def schedule_rulesets(self) -> "list[OsmObject]":
+        """All ScheduleRulesets."""
+        return [
             wrap(schedule) for schedule in self._os_obj.getScheduleRulesets()
-        )
-        col._gallery_title = "Schedules"
-        return col
+        ]
 
     @property
-    def schedule_rules(self) -> "DiagramCollection":
+    def schedule_rules(self) -> "list[OsmObject]":
         """Alias for :attr:`schedule_rulesets` (the rule-based schedules)."""
         return self.schedule_rulesets
 
     @property
-    def schedule_constants(self) -> "DiagramCollection":
-        """All ScheduleConstants, as a gallery-aware collection (``.show()``)."""
-        from ._diagram_gallery import DiagramCollection
-
-        col = DiagramCollection(
+    def schedule_constants(self) -> "list[OsmObject]":
+        """All ScheduleConstants."""
+        return [
             wrap(schedule) for schedule in self._os_obj.getScheduleConstants()
-        )
-        col._gallery_title = "Constant Schedules"
-        return col
+        ]
 
     @property
-    def air_loop_hvac_dedicated_outdoor_air_systems(self) -> "DiagramCollection":
-        """All DOAS units, as a gallery-aware collection (``.show()``)."""
-        from ._diagram_gallery import DiagramCollection
-
-        col = DiagramCollection(
+    def air_loop_hvac_dedicated_outdoor_air_systems(self) -> "list[OsmObject]":
+        """All DOAS units."""
+        return [
             wrap(doas)
             for doas in self._os_obj.getAirLoopHVACDedicatedOutdoorAirSystems()
-        )
-        col._gallery_title = "Dedicated Outdoor Air Systems"
-        return col
+        ]
 
     def get_plant_loop_by_name(self, name: str) -> PlantLoop | None:
         """Return the first plant loop with an exact name match."""
@@ -772,8 +597,7 @@ class Model(OsmObject):
     ) -> list[OsmObject]:
         """Return every object of a type whose name appears in *names*.
 
-        Designed to pair with ``Model.floor_plan()``'s copy-code button, which
-        produces ``model.collect_by_name(OsmObject.Space, [...])``.
+        Example: ``model.collect_by_name(OsmObject.Space, ["Room 1", "Room 2"])``.
 
         Args:
             object_type: A model attribute name, SDK type name, wrapper class
@@ -917,44 +741,6 @@ class Model(OsmObject):
         raw_components = self._os_obj.getZoneHVACComponents()
         return [wrap(component) for component in raw_components]
 
-    def panel(
-        self,
-        object_type: str | None = None,
-        types: list[str] | None = None,
-        units: str = "SI",
-        live: bool = True,
-        height: int = 640,
-        page_size: int | None = None,
-        show_topology: bool = False,
-    ):
-        """Render a Panel spreadsheet editor over the live model.
-
-        Returns a ``pn.viewable.Viewable``; in a notebook the bare return
-        renders inline. Use ``.servable()`` or ``pn.serve(model.panel())``
-        for a standalone app.
-
-        Args:
-            object_type: Initial OS:* type to display; defaults to first by name.
-            types: Restrict the sidebar to these OS:* type names.
-            units: ``"SI"`` (default) or ``"IP"`` display mode.
-            live: ``True`` calls ``setString`` immediately on edit; ``False``
-                stages edits in a pending map until Save is clicked.
-            height: Pixel height of the grid widget.
-            page_size: Rows per page (``None`` = fit all rows to height).
-            show_topology: Show OS:Node/Connection/etc. objects (hidden by default).
-        """
-        from ._panel import build_panel
-        return build_panel(
-            self,
-            object_type=object_type,
-            types=types,
-            units=units,
-            live=live,
-            height=height,
-            page_size=page_size,
-            show_topology=show_topology,
-        )
-
     def autosize_all_objects(self) -> int:
         """Set every autosizable field on every model object to Autosize.
 
@@ -966,127 +752,6 @@ class Model(OsmObject):
         for raw in self._os_obj.modelObjects():
             count += wrap(raw).autosize_all()
         return count
-
-    def schematic(self, **kwargs):
-        """Build a report-ready HVAC schematic of this model.
-
-        Draws the engineering system an engineer expects to see - plant, DOAS,
-        air handling systems, terminals and zone groups - rather than the
-        OpenStudio object graph::
-
-            schematic = model.schematic(style="default")
-            schematic.save("hvac_schematic.svg")
-
-        Keyword args are forwarded to
-        :func:`osmosis.schematic.model_schematic`; ``view``, ``detail``,
-        ``style``, ``zone_grouping``, ``title``, ``aliases`` and the report
-        metadata options are the common ones. Returns a
-        :class:`~osmosis.schematic.api.Schematic`, which renders itself in a
-        notebook and carries ``graph``, ``summary()``, ``caption()`` and
-        ``validate()``.
-        """
-        from .schematic import model_schematic
-
-        return model_schematic(self, **kwargs)
-
-    def show(self) -> None:
-        """Render a "model at a glance" dashboard in a Jupyter notebook.
-
-        An "Overview" tab summarizes the whole model: headline KPIs (floor
-        area, zone/space/loop counts), a floor-area-and-internal-loads-by-
-        space-type table beside its donut, a zone-equipment bar chart, and
-        compact cards for the plant loops, air loops, and building envelope.
-        Alongside it, Schedules / Zones / Air Loops / Plants tabs embed the
-        full interactive galleries of ``model.schedule_constants``
-        (sub-tabbed with ``model.schedule_rulesets``), ``model.thermal_zones``,
-        ``model.air_loops`` (sub-tabbed with
-        ``model.air_loop_hvac_dedicated_outdoor_air_systems``), and
-        ``model.plants`` — each the same widget as calling that collection's
-        own ``.show()``. Building every diagram is eager (one static HTML
-        payload, no lazy server round-trip), so this can be slow to render on
-        a model with many zones or schedules.
-        """
-        from .dashboard import render_model
-
-        dashboard = render_model(self)
-        try:
-            from IPython.display import HTML, display
-
-            display(HTML(dashboard._repr_html_()))
-        except ImportError:
-            print(dashboard._repr_html_())
-
-    def floor_plan(
-        self,
-        theme: str = "dark",
-        property_dict: dict[str, list[Any]] | None = None,
-        show_surfaces: bool = True,
-    ) -> None:
-        """Render an interactive 2D/3D floor plan in a Jupyter notebook.
-
-        Draws the building's spaces as a top-down plan (and an orbitable 3D
-        view), one level at a time. A searchable list runs down the left and a
-        properties/legend panel down the right; pan/zoom with the mouse, recolor
-        via "Color by" (Space Type, Outdoor Air, Thermal Zone, plants,
-        Construction Set, or any Additional Property), and click spaces (in the
-        list, plan, or 3D) to multi-select and inspect them. The left list
-        toggles between Spaces and Space Types — clicking a space type selects
-        all of its spaces at once.
-
-        The Properties panel has an Assign section: select one or more spaces
-        (Ctrl-click, Shift-click, "Select filtered", or a Space Types row) and
-        pick from a dropdown to reassign every selected space at once — Space
-        Type or an Outdoor Air spec (DesignSpecificationOutdoorAir), plus any
-        ``property_dict`` properties. Setting "Color by" to Construction Set
-        adds a Construction Set dropdown there too. Changes are written straight
-        to the live model and the plan recolors. Live assignment needs
-        ``anywidget``.
-
-        A "PDF Overlay" panel (bottom-right) imports a scanned drawing per
-        level and lets you align it (opacity, scale, nudge, page) then Lock it.
-        Overlays are stored in an ``overlay/`` folder beside the notebook —
-        the same folder the lighting take-off uses, so alignment is shared.
-        Requires ``anywidget`` (and ``PyMuPDF`` to render the PDF).
-
-        Args:
-            theme: "dark" (default) or "light".
-            show_surfaces: When True (default), add a Surfaces tree to the
-                inspector: select a single space and its surfaces/sub-surfaces
-                — ``Space -> Surface -> SubSurface`` — are listed in the
-                Properties panel. Clicking a row highlights that exact surface
-                (in gold) in the 3D view, so you can see what each one is. Each
-                surface row shows its type and outside boundary condition; each
-                sub-surface row shows its type.
-            property_dict: Optional ``{property_name: [allowed values]}``. Each
-                named additional Space property gets an editable dropdown in
-                the right-hand inspector, so clicking a space lets you assign
-                one of the allowed values. The choice is written straight back
-                to the space's additional properties, so afterwards
-                ``group_zones_by_additional_space_property(name)`` returns the
-                zones grouped by what you set. Example::
-
-                    rtus = [f"RTU-{i}" for i in range(1, 10)]
-                    model.floor_plan(property_dict={"hvac_system": rtus})
-        """
-        from .floor_plan import render_floor_plan
-
-        # Normalize keys to the same convention the grouping lookup uses, so a
-        # value assigned in the GUI is found by
-        # group_zones_by_additional_space_property(name).
-        normalized_props: dict[str, list[Any]] | None = None
-        if property_dict:
-            normalized_props = {
-                self._normalize_additional_property_name(name): list(values)
-                for name, values in property_dict.items()
-            }
-
-        title = (self.name or "Model") + " — Floor Plan"
-        plan = render_floor_plan(
-            self._os_obj, title=title, theme=theme,
-            property_dict=normalized_props,
-            show_surfaces=show_surfaces,
-        )
-        plan.show()
 
     @property
     def zone_hvac_equipment_lists(self) -> list[OsmObject]:
@@ -1226,6 +891,8 @@ class Model(OsmObject):
             )
         except Exception:
             return "Model()"
+
+
 class AdditionalSpacePropertyZoneGroups(dict):
     """Dictionary of additional-property values to unique thermal zones.
 

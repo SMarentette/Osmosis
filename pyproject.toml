@@ -7,14 +7,15 @@ name = "osmosis"
 version = "0.1.0"
 description = "OpenStudio wrapper library"
 requires-python = ">=3.8"
-dependencies = []
+readme = "README.md"
+license = { file = "LICENSE" }
+dependencies = ["openstudio"]
 
 [project.optional-dependencies]
-panel = ["panel>=1.9,<2"]
+test = ["pytest"]
 
 [tool.setuptools.packages.find]
-where = ["."]
+include = ["osmosis*"]
 
 [tool.setuptools.package-data]
-osmosis = ["py.typed", "*.pyi", "data/*.db", "data/*.json"]
-"osmosis.standards" = ["*.pyi"]
+osmosis = ["py.typed", "*.pyi"]

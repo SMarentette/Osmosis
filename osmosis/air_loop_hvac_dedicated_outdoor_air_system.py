@@ -12,7 +12,7 @@ from .registry import (
     wrap_collection,
 )
 from .air_loop import _attach_erv_to_oa_system, _is_unitary_system, _coils_from_unitary, _fans_from_unitary
-from .mermaid import _idd_type, _is_node
+from ._idd import _idd_type, _is_node
 
 
 @register_custom_wrapper("AirLoopHVACDedicatedOutdoorAirSystem")
@@ -26,7 +26,7 @@ class AirLoopHVACDedicatedOutdoorAirSystem(OsmObject):
     The API mirrors :class:`~osmosis.air_loop.AirLoopHVAC` where it makes
     sense: ``add_to_supply`` places equipment along the outdoor-air path,
     ``add_manager`` targets the supply outlet node, and ``coils`` / ``fans`` /
-    ``setpoint_managers`` / ``show`` behave the same way.
+    ``setpoint_managers`` behave the same way.
 
     Usage::
 
@@ -34,7 +34,6 @@ class AirLoopHVACDedicatedOutdoorAirSystem(OsmObject):
         doas.add_erv(0.75, 0.6)
         doas.add_to_supply(clg_coil, htg_coil, fan)
         doas.add_air_loop(rtu_1, rtu_2)
-        doas.show()
     """
 
     @staticmethod
@@ -309,20 +308,5 @@ class AirLoopHVACDedicatedOutdoorAirSystem(OsmObject):
                     if type(c).__name__.startswith("CoilCooling")
                 )
         return result
-
-    def show(self, width="100%") -> None:
-        """Render the DOAS in a Jupyter notebook.
-
-        Draws the same interactive SVG style as AirLoopHVAC.show(): the
-        outdoor-air treatment chain along the top and the served air loops
-        along the bottom. Hover a component for a tooltip and click it to pin
-        a panel listing every IDD field.
-        """
-        from .loop_diagram import render_doas
-        from ._bridge import display_diagram
-
-        diagram = render_doas(self._os_obj, width=width)
-        display_diagram(diagram._repr_html_())
-
 
 register_snake_alias("doas", "AirLoopHVACDedicatedOutdoorAirSystem")

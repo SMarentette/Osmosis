@@ -73,45 +73,6 @@ def _occupancy_ruleset(model):
     return ruleset
 
 
-def test_schedule_ruleset_render_has_day_type_series():
-    from osmosis.schedule_diagram import render_schedule
-
-    model = osmo.Model.new()
-    diagram = render_schedule(_occupancy_ruleset(model).raw)
-
-    labels = [label for label, _ in diagram.series]
-    assert labels == ["Weekday", "Saturday", "Sunday"]
-
-    html = diagram._repr_html_()
-    assert "<svg" in html
-    assert html.count("<polyline") == 3
-    # Saturday/Sunday resolve to the weekend rule (flat at 0)
-    sat = dict(diagram.series)["Saturday"]
-    assert max(v for _, v in sat) == 0.0
-
-
-def test_schedule_ruleset_show_renders(monkeypatch):
-    import osmosis._bridge as bridge
-
-    captured = {}
-    monkeypatch.setattr(bridge, "display_diagram", lambda html: captured.update(html=html))
-
-    model = osmo.Model.new()
-    _occupancy_ruleset(model).show()
-    assert "<svg" in captured["html"]
-
-
-def test_constant_schedule_renders_flat_line():
-    from osmosis.schedule_diagram import render_schedule
-
-    model = osmo.Model.new()
-    schedule = model.create_constant_schedule("HW", 60.0, unit_type="Temperature")
-    diagram = render_schedule(schedule.raw)
-
-    assert [label for label, _ in diagram.series] == ["All days"]
-    assert diagram.units == "Temperature"
-
-
 def test_schedule_set_collects_and_shows_assigned_schedules():
     model = osmo.Model.new()
     occ = _occupancy_ruleset(model)
@@ -125,23 +86,6 @@ def test_schedule_set_collects_and_shows_assigned_schedules():
 
     names = {s.name for s in schedule_set.assigned_schedules()}
     assert names == {"Occupancy", "Lights"}
-
-
-def test_model_schedule_collections_are_gallery_aware():
-    from osmosis._diagram_gallery import DiagramCollection
-
-    model = osmo.Model.new()
-    _occupancy_ruleset(model)
-    model.schedule_ruleset.create("Lights")
-    model.create_constant_schedule("Activity", 120.0)
-
-    assert isinstance(model.schedule_rulesets, DiagramCollection)
-    assert len(model.schedule_rulesets) == 2
-    # schedule_rules is an alias for the rule-based schedules
-    assert len(model.schedule_rules) == 2
-    assert len(model.schedule_constants) == 1
-    assert hasattr(model.schedule_rulesets, "show")
-    assert hasattr(model.schedule_constants, "show")
 
 
 def test_create_daily_schedule_accepts_a_whole_number_float():
@@ -158,3 +102,16 @@ def test_create_daily_schedule_still_rejects_part_hours():
 
     with pytest.raises(TypeError, match="part-hour"):
         model.create_daily_schedule(name="Half Hour", hours=22.5)
+
+
+def test_model_collections_are_plain_lists_of_wrappers():
+    from osmosis import Model, ScheduleRuleset, ThermalZone
+
+    model = Model.new()
+    model.create_ruleset_schedule("Occ")
+    model.thermal_zone.create(name="Core")
+
+    assert type(model.schedule_rulesets) is list
+    assert isinstance(model.schedule_rulesets[0], ScheduleRuleset)
+    assert isinstance(model.thermal_zones[0], ThermalZone)
+    assert model.air_loops == model.plant_loops == model.schedule_constants == []

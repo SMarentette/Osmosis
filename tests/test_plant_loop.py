@@ -150,25 +150,3 @@ def test_plant_loop_adds_supply_demand_and_manager_components():
     assert any(component.name == "Heating Boiler" for component in loop.supply_components)
     assert any(component.name == "AHU Heating Coil" for component in loop.demand_components)
     assert [manager.name for manager in loop.setpoint_managers] == ["HW Reset"]
-
-
-def test_plant_loop_mermaid_shows_supply_managers_and_demand():
-    model = osmo.Model.new()
-    loop = model.plant_loop.create(name="Heating Loop")
-    loop.add_supply(model.pump_variable_speed.create(name="Heating Pump"))
-    loop.add_demand(model.coil_heating_water.create(name="AHU Heating Coil"))
-    loop.add_manager(
-        model.setpoint_manager_outdoor_air_reset.create(name="HW Reset")
-    )
-
-    diagram = loop._build_mermaid()
-
-    assert "graph LR" in diagram
-    assert 'subgraph SUPPLY ["Supply Side"]' in diagram
-    assert 'subgraph MGRS ["Managers"]' in diagram
-    assert 'subgraph DEMAND ["Demand Side"]' in diagram
-    assert "Pump Variable Speed<br/>Heating Pump" in diagram
-    assert "Coil Heating Water<br/>AHU Heating Coil" in diagram
-    assert "Setpoint Manager Outdoor Air Reset<br/>HW Reset" in diagram
-    assert "SO --> DI" in diagram
-    assert "DO -. return .-> SI" in diagram

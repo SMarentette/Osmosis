@@ -1,12 +1,2 @@
 openstudio
 pytest
-panel
-watchfiles
-pandas
-openpyxl
-PyMuPDF
-anywidget
-traitlets
-ipywidgets
-ipython
-matplotlib

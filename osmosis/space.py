@@ -251,9 +251,8 @@ class Space(OsmObject):
     def dhw_w_per_person(self) -> float | None:
         """Service-hot-water design load in W per person.
 
-        Resolved from the space's own ``dhw_w_per_person`` additional property —
-        which ``Model.floor_plan`` writes when you assign a SpaceType in the GUI
-        — falling back to the assigned :class:`SpaceType`'s
+        Resolved from the space's own ``dhw_w_per_person`` additional property,
+        falling back to the assigned :class:`SpaceType`'s
         :attr:`~osmosis.space_type.SpaceType.dhw_load`. ``None`` when neither is
         set. Assigning a value writes the space's additional property; assigning
         ``None`` clears it.

@@ -81,12 +81,6 @@ from .air_loop_hvac_dedicated_outdoor_air_system import (
     AirLoopHVACDedicatedOutdoorAirSystem,
 )
 from .schedules import create_daily_schedule, create_ruleset_schedule
-from .standards import (
-    SpaceTemplateStandards,
-    VentilationStandard,
-    ScheduleTemplates,
-)
-from .infiltration import InfiltrationStandard
 from .utility_cost import Utility, UtilityCost, UtilityType, UtilityUnits
 
 # ---- Type namespace on OsmObject -------------------------------------------
@@ -178,10 +172,6 @@ __all__ = [
     "AirLoopHVACDedicatedOutdoorAirSystem",
     "create_daily_schedule",
     "create_ruleset_schedule",
-    "SpaceTemplateStandards",
-    "ScheduleTemplates",
-    "VentilationStandard",
-    "InfiltrationStandard",
     "Utility",
     "UtilityCost",
     "UtilityType",

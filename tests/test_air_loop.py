@@ -1,10 +1,7 @@
-import xml.dom.minidom as minidom
 
 import openstudio
 import osmosis as osmo
 import pytest
-from osmosis.air_loop import MermaidDiagram
-from osmosis.loop_diagram import render_air_loop
 
 
 def test_model_air_loops_returns_wrapped_air_loops():
@@ -194,27 +191,6 @@ def test_add_to_supply_raises_when_openstudio_rejects_component():
     assert "AirLoopHVACUnitarySystem" in message
 
 
-def test_air_loop_diagram_expands_unitary_system_components():
-    model = osmo.Model.new()
-    loop = model.air_loop.create(name="Loop")
-    unitary = model.air_loop_hvac_unitary_system.create(name="ASHP")
-    fan = model.fan_system_model.create(name="Core Fan")
-    cooling = model.coil_cooling_dx_multi_speed.create(name="ASHP Coil")
-    supplemental = model.coil_heating_electric.create(name="Backup Coil")
-
-    unitary.set_supply_fan(fan)
-    unitary.set_cooling_coil(cooling)
-    unitary.set_supplemental_heating_coil(supplemental)
-    loop.add_to_supply(unitary)
-
-    diagram = loop._build_mermaid()
-
-    assert "Unitary System<br/>ASHP" in diagram
-    assert "Fan System Model<br/>Core Fan" in diagram
-    assert "Coil Cooling DX Multi Speed<br/>ASHP Coil" in diagram
-    assert "Coil Heating Electric<br/>Backup Coil" in diagram
-
-
 def test_air_loop_can_create_and_add_outdoor_air_system():
     model = osmo.Model.new()
     loop = model.air_loop.create(name="Main Loop")
@@ -241,7 +217,6 @@ def test_air_loop_can_create_and_add_outdoor_air_system():
     )
     assert raw_controller_mech_vent.systemOutdoorAirMethod() == "ZoneSum"
     assert raw_oa_system.airLoopHVAC().get().handle() == loop.raw.handle()
-    assert "OA System" in loop._build_mermaid(show_names=False)
 
 
 def test_air_loop_can_add_existing_outdoor_air_objects():
@@ -294,37 +269,6 @@ def test_air_loop_can_create_and_add_erv_to_existing_oa_system():
     assert erv.raw.sensibleEffectivenessat100CoolingAirFlow() == 0.76
     assert erv.raw.latentEffectivenessat100HeatingAirFlow() == 0.55
     assert erv.raw.latentEffectivenessat100CoolingAirFlow() == 0.55
-    assert "ERV<br/>Main Loop ERV" in loop._build_mermaid()
-
-
-def test_air_loop_diagram_orders_oa_supply_then_demand_and_can_minimize_demand():
-    model = osmo.Model.new()
-    loop = model.air_loop.create(name="Main Loop")
-    controller_oa = openstudio.model.ControllerOutdoorAir(model.raw)
-    controller_mech_vent = openstudio.model.ControllerMechanicalVentilation(model.raw)
-    oa_system = openstudio.model.AirLoopHVACOutdoorAirSystem(model.raw)
-    loop.add_outdoor_air(oa_system, controller_oa, controller_mech_vent)
-    loop.add_branch(model.thermal_zone.create(name="Zone 1"))
-    loop.add_branch(model.thermal_zone.create(name="Zone 2"))
-
-    diagram = loop._build_mermaid()
-    minimized = loop._build_mermaid(minimize_demand=True)
-
-    assert "graph LR" in diagram
-    assert diagram.index('subgraph OA ["Outdoor Air"]') < diagram.index(
-        'subgraph SUPPLY ["Supply Side"]'
-    )
-    assert diagram.index('subgraph SUPPLY ["Supply Side"]') < diagram.index(
-        'subgraph DEMAND ["Demand Side"]'
-    )
-    assert "OA_MXR --> SI" in diagram
-    assert "SO --> ZSPLIT" in diagram
-    assert 'RETURN_BACK["Return<br/>&larr; Supply"]' in diagram
-    assert "RI -.-> RETURN_BACK" in diagram
-    assert "RI -. return .-> SI" not in diagram
-    assert 'ZSUMMARY[["2 Zones"]]' in minimized
-    assert "Zone 1" not in minimized
-    assert "Zone 2" not in minimized
 
 
 def test_air_loop_add_erv_creates_oa_system_when_missing():
@@ -414,113 +358,6 @@ def test_add_dcv_non_co2_method_does_not_enable_contaminant_balance():
     loop.add_dcv(osmo.SystemOutdoorAirMethod.ZONE_SUM)
 
     assert model.raw.getZoneAirContaminantBalance().carbonDioxideConcentration() is False
-
-
-def test_mermaid_diagram_has_notebook_display_representations():
-    diagram = MermaidDiagram(
-        "graph TD\n    A --> B",
-        minimized_source="graph TD\n    A --> C",
-    )
-    bundle = diagram._repr_mimebundle_()
-
-    assert bundle["text/vnd.mermaid"].startswith("graph TD")
-    assert "https://mermaid.ink/svg/" in bundle["text/html"]
-    assert "Zoom" in bundle["text/html"]
-    assert "50%" in bundle["text/html"]
-    assert "75%" in bundle["text/html"]
-    assert "150%" in bundle["text/html"]
-    assert "overflow-x: auto" in bundle["text/html"]
-    assert "overflow-y: auto" in bundle["text/html"]
-    assert "availableHeight" in bundle["text/html"]
-    assert "--viewport-height" not in bundle["text/html"]
-    assert "h-scroll-top" in bundle["text/html"]
-    assert "v-scroll-left" not in bundle["text/html"]
-    assert "v-scroll-right" not in bundle["text/html"]
-    assert "Minimize Demand" in bundle["text/html"]
-    assert "diagram-minimized" in bundle["text/html"]
-    assert diagram.image_url().startswith("https://mermaid.ink/svg/")
-    assert str(diagram).startswith("graph TD")
-
-
-def test_mermaid_diagram_can_render_non_zoomable_html():
-    diagram = MermaidDiagram("graph TD\n    A --> B", zoomable=False)
-    html = diagram._repr_html_()
-
-    assert "Zoom" not in html
-    assert "<img" in html
-
-
-def _vav_loop_with_oa_and_zones():
-    # Returns (loop, keepalive). The keepalive list holds every SWIG object the
-    # caller must keep referenced: if these are collected before the loop is
-    # rendered, OpenStudio's SWIG finalizers leave a stale CPython error
-    # indicator that makes the next SDK call (e.g. supplyComponents) fail. This
-    # affects any reader of the loop, including the legacy Mermaid renderer.
-    model = osmo.Model.new()
-    loop = model.air_loop.create(name="SVG Loop")
-    controller_oa = openstudio.model.ControllerOutdoorAir(model.raw)
-    controller_mech_vent = openstudio.model.ControllerMechanicalVentilation(model.raw)
-    oa_system = openstudio.model.AirLoopHVACOutdoorAirSystem(model.raw)
-    loop.add_outdoor_air(oa_system, controller_oa, controller_mech_vent)
-    fan = openstudio.model.FanSystemModel(model.raw)
-    fan.setName("Supply Fan")
-    loop.add_to_supply(osmo.wrap(fan))
-    manager = openstudio.model.SetpointManagerOutdoorAirReset(model.raw)
-    manager.setName("SAT Reset")
-    manager.addToNode(loop.raw.supplyOutletNode())
-    zone_1 = model.thermal_zone.create(name="Zone 1")
-    loop.add_branch(zone_1)
-    zone_2 = model.thermal_zone.create(name="Zone 2")
-    loop.add_branch(zone_2)
-    keepalive = [model, controller_oa, controller_mech_vent, oa_system, fan,
-                 manager, zone_1, zone_2]
-    return loop, keepalive
-
-
-def test_loop_diagram_renders_well_formed_svg_with_loop_regions():
-    loop, _keepalive = _vav_loop_with_oa_and_zones()
-
-    diagram = render_air_loop(loop.raw)
-    svg = str(diagram)
-
-    # Valid XML that mimics the OpenStudio racetrack: supply, demand, OA branch.
-    minidom.parseString(svg)
-    assert "<svg" in svg
-    assert "Supply Inlet" in svg and "Supply Outlet" in svg
-    assert "Demand Inlet" in svg and "Demand Outlet" in svg
-    # The OA branch chips show the actual node names.
-    assert "Outboard OA Node" in svg and "Relief Node" in svg
-    assert "Supply Equipment" in svg
-    assert "Supply Fan" in svg  # the fan's name renders on its box
-    assert diagram._info  # per-component data is captured for interactivity
-
-
-def test_loop_diagram_embeds_clickable_component_fields():
-    loop, _keepalive = _vav_loop_with_oa_and_zones()
-
-    diagram = render_air_loop(loop.raw)
-    html = diagram._repr_html_()
-
-    # Each component carries a data-cid and its IDD fields are embedded as JSON
-    # for the hover tooltip / click-to-inspect detail panel.
-    assert "data-cid=" in html
-    assert 'class="osm-data"' in html
-    assert "Availability Schedule Name" in html  # a fan IDD field
-    # interactive affordances
-    assert "tooltip" in html and "panel" in html
-    info = diagram._info
-    assert any(c["type"] == "Fan System Model" for c in info.values())
-
-
-def test_loop_diagram_minimize_demand_collapses_zones():
-    loop, _keepalive = _vav_loop_with_oa_and_zones()
-
-    diagram = render_air_loop(loop.raw, minimize_demand=True)
-    svg = str(diagram)
-
-    assert "2 Zones" in svg
-    assert "Zone 1" not in svg
-    assert "Zone 2" not in svg
 
 
 def test_remove_branch_for_zone_supports_swapping_a_terminal():

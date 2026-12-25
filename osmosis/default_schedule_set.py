@@ -120,20 +120,6 @@ class DefaultScheduleSet(OsmObject):
             schedules.append(wrap(raw))  # type: ignore[arg-type]
         return schedules
 
-    def show(self) -> None:
-        """Plot every schedule in this set in a Jupyter notebook.
-
-        Renders a searchable gallery: a list of the set's schedules on the
-        left, each plotted as a 24-hour step chart (with Weekday / Saturday /
-        Sunday toggles) on the right — the same browsing pattern as
-        ``model.thermal_zones.show()``.
-        """
-        from ._diagram_gallery import DiagramCollection
-
-        collection = DiagramCollection(self.assigned_schedules())
-        collection._gallery_title = f"{self.name or 'Schedule Set'} — Schedules"
-        collection.show()
-
     def _repr_html_(self) -> str:
         """Rich Jupyter display showing schedule set details."""
         try:

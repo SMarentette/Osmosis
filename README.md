@@ -9,16 +9,17 @@ Osmosis is named for smooth flow as the library absorbs OpenStudio's rough edges
 - **No more `.get()`**: Access properties directly with `space.name` instead of `space.getName().get()`
 - **Pythonic setters**: Use `space.name = "Office"` instead of `space.setName("Office")`
 - **Auto-unwrapping**: SWIG Optional<T> types handled automatically
-- **Jupyter-friendly**: HTML displays in notebooks
+- **Jupyter-friendly**: Objects display as readable HTML in notebooks
 - **Thin wrapper**: Full SDK power, minimal abstraction
 
 ## Installation
 
 ```bash
-pip install openstudio  # Install OpenStudio
+pip install git+https://github.com/SMarentette/osmosis-core.git
 ```
 
-Then fork or download this repository to get Osmosis. 
+This also installs the `openstudio` Python bindings.
+
 ## Quickstart
 
 ```python
@@ -29,16 +30,16 @@ model = osmo.Model.new()
 
 # Create objects with Pythonic syntax
 office = model.add_space_type("Open Office")
-zone = model.add_thermal_zone("Core Zone")
-space = model.add_space("Office 1019")
+zone = model.thermal_zone.create(name="Core Zone")
+space = model.space.create(name="Office 101")
 
 # No .get() or setName() needed
 space.name = "Executive Office"
 print(space.name)  # Direct access
 
 # Set relationships
-space.set_space_type(office)
-space.set_thermal_zone(zone)
+space.space_type = office
+space.thermal_zone = zone
 
 # Query collections
 for space in model.spaces:
@@ -104,7 +105,7 @@ This guide explains how to add custom behavior to any OpenStudio object in Osmos
 All ~100 OpenStudio objects work automatically through the base `OsmObject` class. You only need to create a custom wrapper when you want to add special behavior like:
 
 - Computed properties (e.g., `floor_area`, `volume`)
-- Relationship helpers (e.g., `add_space()`, `set_thermal_zone()`)
+- Relationship helpers (e.g., `add_space()`)
 - Custom display formatting
 - Domain-specific convenience methods
 

@@ -177,26 +177,6 @@ class ThermalZone(OsmObject):
             )
         return self
 
-    def show(self, width="100%") -> None:
-        """Render this thermal zone in a Jupyter notebook.
-
-        Draws an interactive, OpenStudio-style SVG with the zone at the bottom
-        and every piece of conditioning equipment stacked above it. Each
-        equipment card lists all of its components (fans, coils, heat
-        exchangers, terminals). The thermostat heating and cooling setpoint
-        schedules are always shown — an unset one is flagged in red — along
-        with the humidistat schedules when one is present. Plant loops feeding
-        a water coil and the air loop feeding a terminal connect with dashed
-        links; equipment that draws its own outdoor air is marked as a "Zone
-        Loop". Hover a component for a tooltip and click it to pin its IDD
-        fields.
-        """
-        from .zone_diagram import render_thermal_zone
-        from ._bridge import display_diagram
-
-        diagram = render_thermal_zone(self._os_obj, width=width)
-        display_diagram(diagram._repr_html_())
-
     def set_sizing_supply_air_temperatures(
         self,
         cooling: float,

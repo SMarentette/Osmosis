@@ -4,11 +4,7 @@ from __future__ import annotations
 
 from .base import OsmObject
 from .registry import register_custom_wrapper, wrap, wrap_collection
-from .mermaid import (
-    MermaidDiagram,
-    build_plant_loop_mermaid_diagram,
-    _idd_type,
-)
+from ._idd import _idd_type
 
 
 @register_custom_wrapper("PlantLoop")
@@ -119,49 +115,6 @@ class PlantLoop(OsmObject):
     def availability_managers(self) -> list[OsmObject]:
         """Get availability managers assigned to this plant loop."""
         return wrap_collection(self._os_obj.availabilityManagers())
-
-    def _build_mermaid(self, show_names: bool = True) -> str:
-        """Build a Mermaid flowchart string for this plant loop."""
-        return build_plant_loop_mermaid_diagram(
-            self._os_obj,
-            show_names=show_names,
-        )
-
-    def show(
-        self,
-        show_names: bool = True,
-        width="100%",
-        zoomable: bool = True,
-        engine: str = "svg",
-    ) -> None:
-        """Render the plant loop in a Jupyter notebook.
-
-        By default this draws an interactive, OpenStudio-style SVG loop with
-        supply equipment along the top and demand equipment along the bottom.
-        Hover a component for a tooltip and click it to inspect its IDD
-        fields. Pass ``engine="mermaid"`` for the legacy Mermaid renderer.
-        """
-        if engine == "mermaid":
-            src = self._build_mermaid(show_names=show_names)
-            diagram = MermaidDiagram(
-                src,
-                width=width if isinstance(width, int) else 3000,
-                zoomable=zoomable,
-            )
-            try:
-                from IPython.display import HTML, display
-
-                display(HTML(diagram._repr_html_()))
-            except ImportError:
-                print(src)
-            return
-
-        from .loop_diagram import render_plant_loop
-        from ._bridge import display_diagram
-
-        diagram = render_plant_loop(self._os_obj, width=width)
-        display_diagram(diagram._repr_html_())
-
 
 def _component_label(raw) -> str:
     name = raw.nameString().strip()

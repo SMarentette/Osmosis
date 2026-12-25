@@ -8,14 +8,7 @@ import openstudio
 
 from .base import OsmObject
 from .registry import register_custom_wrapper, wrap, wrap_collection
-from .mermaid import (
-    MermaidDiagram,
-    build_mermaid_diagram,
-    _idd_type,
-    _is_node,
-    _is_oa_system,
-    _cast,
-)
+from ._idd import _cast, _idd_type, _is_node, _is_oa_system
 
 
 class SystemOutdoorAirMethod(Enum):
@@ -579,7 +572,6 @@ class AirLoopHVAC(OsmObject):
         for manager in managers:
             raw = OsmObject.unwrap(manager)
             if not raw.addToNode(raw_node):
-                from .mermaid import _idd_type
                 name = raw.nameString().strip()
                 idd = _idd_type(raw)
                 label = f"{idd} '{name}'" if name else idd
@@ -648,89 +640,3 @@ class AirLoopHVAC(OsmObject):
                     if type(c).__name__.startswith("CoilCooling")
                 )
         return result
-
-    def _build_mermaid(
-        self,
-        show_names: bool = True,
-        minimize_demand: bool = False,
-    ) -> str:
-        """Build a Mermaid flowchart string for this air loop.
-
-        Nodes render as circles ``(( ))``, equipment as rectangles ``[ ]``,
-        system boundaries as stadiums ``([ ])``, and zones as double
-        brackets ``[[ ]]``.
-        """
-        return build_mermaid_diagram(
-            self._os_obj,
-            show_names=show_names,
-            minimize_demand=minimize_demand,
-        )
-
-    def show(
-        self,
-        show_names: bool = True,
-        width="100%",
-        zoomable: bool = True,
-        minimize_demand: bool = False,
-        demand_toggle: bool = True,
-        engine: str = "svg",
-    ) -> None:
-        """Render the air loop in a Jupyter notebook.
-
-        By default this draws an interactive, OpenStudio-style SVG "racetrack"
-        loop: supply side along the top, demand zones along the bottom, an
-        outdoor-air branch, and small circular nodes between components. Hover
-        a component for a tooltip and click it to pin a panel listing every
-        IDD field. Pass ``engine="mermaid"`` for the legacy Mermaid renderer.
-        """
-        if engine == "mermaid":
-            self._show_mermaid(
-                show_names=show_names,
-                width=width if isinstance(width, int) else 3600,
-                zoomable=zoomable,
-                minimize_demand=minimize_demand,
-                demand_toggle=demand_toggle,
-            )
-            return
-
-        from .loop_diagram import render_air_loop
-        from ._bridge import display_diagram
-
-        diagram = render_air_loop(
-            self._os_obj,
-            minimize_demand=minimize_demand,
-            width=width,
-        )
-        display_diagram(diagram._repr_html_())
-
-    def _show_mermaid(
-        self,
-        show_names: bool = True,
-        width=3600,
-        zoomable: bool = True,
-        minimize_demand: bool = False,
-        demand_toggle: bool = True,
-    ) -> None:
-        """Render the air loop as a Mermaid diagram in a Jupyter notebook."""
-        src = self._build_mermaid(
-            show_names=show_names,
-            minimize_demand=minimize_demand,
-        )
-        minimized_src = None
-        if demand_toggle and not minimize_demand and list(self._os_obj.thermalZones()):
-            minimized_src = self._build_mermaid(
-                show_names=show_names,
-                minimize_demand=True,
-            )
-        diagram = MermaidDiagram(
-            src,
-            width=width,
-            zoomable=zoomable,
-            minimized_source=minimized_src,
-        )
-        try:
-            from IPython.display import HTML, display
-
-            display(HTML(diagram._repr_html_()))
-        except ImportError:
-            print(src)

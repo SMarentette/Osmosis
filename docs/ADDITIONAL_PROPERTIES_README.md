@@ -12,13 +12,13 @@ import osmosis as osmo
 
 # Create a model and add some objects
 model = osmo.Model.new()
-space = model.add_space("Office")
+space = model.space.create(name="Office")
 
 # Access additional properties (creates if doesn't exist)
 props = space.additional_properties
 
 # Set custom properties with automatic type detection
-props.building_code = "NECB 2020"
+props.building_code = "ASHRAE 90.1-2019"
 props.dhw_watt_occ = 90
 props.is_occupied = True
 

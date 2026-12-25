@@ -17,14 +17,3 @@ class ScheduleRuleset(OsmObject):
         if name:
             rule.name = name
         return rule
-
-    def show(self) -> None:
-        """Plot this schedule's day profiles in a Jupyter notebook.
-
-        Renders a 24-hour step chart with toggle buttons for each day type the
-        schedule carries (Weekday / Saturday / Sunday, plus design days).
-        """
-        from .schedule_diagram import render_schedule
-        from ._bridge import display_diagram
-
-        display_diagram(render_schedule(self._os_obj)._repr_html_())
